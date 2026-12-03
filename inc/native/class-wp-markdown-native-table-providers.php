@@ -168,23 +168,6 @@ abstract class WP_Markdown_Native_File_Provider implements WP_Markdown_Native_Ca
 	 * @return array<int,array<string,mixed>>|WP_Markdown_Query_Result
 	 */
 	protected function bounded_rows( array $rows, WP_Markdown_Native_Table_Access $access, ?callable $hydrate = null, bool $ordered = false ): array|WP_Markdown_Query_Result {
-		$case_order = false;
-		foreach ( $access->order_by() as $item ) {
-			$case_order = $case_order || null !== ( $item['case'] ?? null );
-		}
-		if ( $case_order && null !== $hydrate ) {
-			// A searched CASE may rank on canonical body content that the post
-			// catalogue intentionally omits. It must see every ordering value
-			// before the bound chooses which rows survive.
-			foreach ( $rows as $offset => $row ) {
-				$hydrated = $hydrate( $offset, $row );
-				if ( $hydrated instanceof WP_Markdown_Query_Result ) {
-					return $hydrated;
-				}
-				$rows[ $offset ] = $hydrated;
-			}
-			$hydrate = null;
-		}
 		if ( ! $ordered ) {
 			$rows = $this->schema->ordered_rows( $rows, $access->order_by() );
 			if ( null === $rows ) {
@@ -276,25 +259,12 @@ final class WP_Markdown_Native_Post_Provider extends WP_Markdown_Native_File_Pro
 		return null === $scope ? '*' : implode( ',', $scope );
 	}
 
-	/** Cache orderings that can be answered from metadata without body hydration. */
-	private function order_key( WP_Markdown_Native_Table_Access $access ): ?string {
-		foreach ( $access->order_by() as $item ) {
-			if ( null !== ( $item['case'] ?? null ) ) {
-				return null;
-			}
-		}
-		return hash( 'sha256', serialize( $access->order_by() ) );
-	}
-
 	/**
 	 * @param array<int,array{post:object,row:array<string,mixed>,file:array<string,mixed>,identity:array<string,int>}> $candidates
 	 * @return array{candidates:array<int,array{post:object,row:array<string,mixed>,file:array<string,mixed>,identity:array<string,int>}>,ordered:bool}
 	 */
 	private function ordered_scoped_candidates( string $scope, array $candidates, WP_Markdown_Native_Table_Access $access ): array {
-		$key = $this->order_key( $access );
-		if ( null === $key ) {
-			return array( 'candidates' => $candidates, 'ordered' => false );
-		}
+		$key = hash( 'sha256', serialize( $access->order_by() ) );
 		if ( isset( $this->scoped_ordered_posts[ $scope ][ $key ] ) ) {
 			return array( 'candidates' => $this->scoped_ordered_posts[ $scope ][ $key ], 'ordered' => true );
 		}

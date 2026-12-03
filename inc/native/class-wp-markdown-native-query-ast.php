@@ -27,11 +27,11 @@ final class WP_Markdown_Native_SQL_Identifier {
 
 final class WP_Markdown_Native_SQL_Literal {
 	public function __construct(
-		private readonly int|string $value,
+		private readonly int|string|null $value,
 		private readonly int $sql_offset
 	) {}
 
-	public function value(): int|string {
+	public function value(): int|string|null {
 		return $this->value;
 	}
 

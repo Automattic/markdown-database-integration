@@ -252,14 +252,21 @@ final class WP_Markdown_Native_Table_Schema {
 				&& 1 === count( $predicate->values() )
 				&& null !== WP_Markdown_Native_Runtime_Factory::normalize_ascii_ci( $predicate->values()[0] );
 		}
-		return $this->allows_lookup( $predicate->column(), $predicate->operator(), $predicate->values() )
-			|| $this->allows_filter( $predicate->column(), $predicate->operator(), $predicate->values() );
+		$values = $predicate->values();
+		if ( in_array( $predicate->operator(), array( 'IN', 'NOT IN' ), true ) && in_array( null, $values, true ) ) {
+			$values = array_values( array_filter( $values, static fn( $value ): bool => null !== $value ) );
+			if ( array() === $values ) {
+				return $this->has_column( $predicate->column() );
+			}
+		}
+		return $this->allows_lookup( $predicate->column(), $predicate->operator(), $values )
+			|| $this->allows_filter( $predicate->column(), $predicate->operator(), $values );
 	}
 
 	/** @param array<string,mixed> $row @param array<int,WP_Markdown_Native_Query_Predicate> $predicates */
 	public function matches( array $row, array $predicates ): bool {
 		foreach ( $predicates as $predicate ) {
-			if ( ! $this->matches_predicate( $row, $predicate ) ) {
+			if ( true !== $this->predicate_value( $row, $predicate ) ) {
 				return false;
 			}
 		}
@@ -413,16 +420,8 @@ final class WP_Markdown_Native_Table_Schema {
 	public function unsupported_order_reason( array $order_by, array $rows ): ?string {
 		$leading = self::leading_order_column( $order_by );
 		foreach ( $order_by as $position => $item ) {
-			$case = $item['case'] ?? null;
-			if ( null !== $case ) {
-				foreach ( $case['branches'] as $branch ) {
-					foreach ( $branch['predicates'] as $predicate ) {
-						if ( ! $this->supports_predicate( $predicate ) ) {
-							return 'unsupported_order';
-						}
-					}
-				}
-				continue;
+			if ( isset( $item['case'] ) ) {
+				return 'unsupported_order';
 			}
 			$column = $item['column'];
 			if ( null !== ( $item['field'] ?? null ) ) {
@@ -486,7 +485,7 @@ final class WP_Markdown_Native_Table_Schema {
 			return null;
 		}
 		$item = 1 === count( $order_by ) ? $order_by[0] : null;
-		if ( null !== $item && ( null !== ( $item['case'] ?? null ) || null !== ( $item['like'] ?? null ) || null !== ( $item['field'] ?? null ) || $item['column'] !== $this->natural_order || array() === array_diff( $this->identity_columns, array( $item['column'] ) ) ) ) {
+		if ( null !== $item && ( null !== ( $item['like'] ?? null ) || null !== ( $item['field'] ?? null ) || $item['column'] !== $this->natural_order || array() === array_diff( $this->identity_columns, array( $item['column'] ) ) ) ) {
 			$keys = array();
 			foreach ( $rows as $offset => $row ) {
 				$keys[ $offset ] = $this->order_item_value( $item, $row );
@@ -528,7 +527,7 @@ final class WP_Markdown_Native_Table_Schema {
 	private function order_key( array $row, array $order_by ): array {
 		$key = array();
 		foreach ( $order_by as $item ) {
-			if ( null !== ( $item['case'] ?? null ) || null !== ( $item['like'] ?? null ) || null !== ( $item['field'] ?? null ) ) {
+			if ( null !== ( $item['like'] ?? null ) || null !== ( $item['field'] ?? null ) ) {
 				$key[] = array(
 					'value'      => $this->order_item_value( $item, $row ),
 					'descending' => $item['descending'],
@@ -558,16 +557,7 @@ final class WP_Markdown_Native_Table_Schema {
 	 * @param array<string,mixed> $item Order term.
 	 * @param array<string,mixed> $row  Source row.
 	 */
-	private function order_item_value( array $item, array $row ): mixed {
-		$case = $item['case'] ?? null;
-		if ( null !== $case ) {
-			foreach ( $case['branches'] as $branch ) {
-				if ( $this->matches( $row, $branch['predicates'] ) ) {
-					return $branch['value'];
-				}
-			}
-			return $case['else'];
-		}
+	public function order_item_value( array $item, array $row ): mixed {
 		$pattern = $item['like'] ?? null;
 		if ( null !== ( $item['field'] ?? null ) ) {
 			$value = $row[ $item['column'] ] ?? null;
@@ -585,6 +575,19 @@ final class WP_Markdown_Native_Table_Schema {
 			return $this->order_value( $item['column'], $row[ $item['column'] ] ?? null );
 		}
 		return $this->value_matches_like( $item['column'], $row[ $item['column'] ] ?? null, (string) $pattern ) ? 1 : 0;
+	}
+
+	/** Preserve SQL UNKNOWN for callers that use a predicate as a value. */
+	public function predicate_value( array $row, WP_Markdown_Native_Query_Predicate $predicate ): ?bool {
+		if ( null === ( $row[ $predicate->column() ] ?? null ) && ! in_array( $predicate->operator(), array( 'IS NULL', 'IS NOT NULL', 'AND', 'OR', 'FALSE' ), true ) ) {
+			return null;
+		}
+		$matches = $this->matches_predicate( $row, $predicate );
+		if ( in_array( $predicate->operator(), array( 'IN', 'NOT IN' ), true ) && in_array( null, $predicate->values(), true ) ) {
+			// A matching non-NULL member decides the result; otherwise it is unknown.
+			return $matches === ( 'IN' === $predicate->operator() ) ? $matches : null;
+		}
+		return $matches;
 	}
 
 	/** @param array<string,mixed> $row */
@@ -682,7 +685,7 @@ final class WP_Markdown_Native_Table_Schema {
 		}
 		$column = $this->column( $predicate->column() );
 		return $this->normalized_predicate_values[ $predicate ] = array_map(
-			static fn( mixed $value ): mixed => $column->normalize( $value ),
+			static fn( mixed $value ): mixed => null === $value ? null : $column->normalize( $value ),
 			$predicate->values()
 		);
 	}
@@ -720,7 +723,7 @@ final class WP_Markdown_Native_Table_Schema {
 	 * NULL sorts before every value, including an integer zero that PHP's
 	 * loose comparison would otherwise treat as equal to it.
 	 */
-	private static function compare_order_values( mixed $left, mixed $right ): int {
+	public static function compare_order_values( mixed $left, mixed $right ): int {
 		if ( null === $left || null === $right ) {
 			return ( null !== $left ) <=> ( null !== $right );
 		}

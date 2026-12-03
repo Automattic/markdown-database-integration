@@ -105,13 +105,15 @@ final class WP_Markdown_Native_Query_Parser {
 			$ast->scalar_projection()
 		);
 		$scalar_predicates = array_map( fn( WP_Markdown_Native_SQL_Scalar_Predicate $predicate ): WP_Markdown_Native_Query_Scalar_Predicate => $this->lower_scalar_predicate( $predicate, $base_source, $flat_source, $bindings ), $ast->scalar_predicates() );
-		$boolean_predicate = null === $ast->boolean_predicate() ? null : new WP_Markdown_Native_Query_Boolean_Predicate( array_map( function ( array $group ) use ( $base_source, $flat_source, $child_outer_sources, $bindings, $table_columns ): array {
-			return array_map( function ( WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate $predicate ) use ( $base_source, $flat_source, $child_outer_sources, $bindings, $table_columns ): WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate|WP_Markdown_Native_Query_Subquery {
-				if ( $predicate instanceof WP_Markdown_Native_SQL_Scalar_Predicate ) { return $this->lower_scalar_predicate( $predicate, $base_source, $flat_source, $bindings ); }
-				if ( $predicate instanceof WP_Markdown_Native_SQL_Subquery_Predicate ) { return $this->lower_subquery( $predicate, $child_outer_sources, $table_columns, $bindings ); }
-				return $this->lower_predicate( $predicate, $base_source, $bindings );
-			}, $group );
-		}, $ast->boolean_predicate()->groups() ) );
+		$lower_boolean = fn( WP_Markdown_Native_SQL_Boolean_Predicate $predicate, ?string $source, ?string $flat ): WP_Markdown_Native_Query_Boolean_Predicate => new WP_Markdown_Native_Query_Boolean_Predicate( array_map(
+			fn( array $group ): array => array_map( fn( $term ) => match ( true ) {
+				$term instanceof WP_Markdown_Native_SQL_Scalar_Predicate => $this->lower_scalar_predicate( $term, $source, $flat, $bindings ),
+				$term instanceof WP_Markdown_Native_SQL_Subquery_Predicate => $this->lower_subquery( $term, $child_outer_sources, $table_columns, $bindings ),
+				default => $this->lower_predicate( $term, $source, $bindings ),
+			}, $group ),
+			$predicate->groups()
+		) );
+		$boolean_predicate = null === $ast->boolean_predicate() ? null : $lower_boolean( $ast->boolean_predicate(), $base_source, $flat_source );
 		$scalar_having = array_map( fn( WP_Markdown_Native_SQL_Scalar_Predicate $predicate ): WP_Markdown_Native_Query_Scalar_Predicate => $this->lower_scalar_predicate( $predicate, null, $flat_source, $bindings ), $ast->scalar_having() );
 		$seen = array();
 		foreach ( $ast->projection() as $column ) {
@@ -201,12 +203,13 @@ final class WP_Markdown_Native_Query_Parser {
 				'case'       => null === ( $item['case'] ?? null ) ? null : array(
 					'branches' => array_map(
 						fn( array $branch ): array => array(
-							'predicates' => array_map( fn( WP_Markdown_Native_SQL_Predicate $predicate ): WP_Markdown_Native_Query_Predicate => $this->lower_predicate( $predicate, $base_source, $bindings ), $branch['predicates'] ),
-							'value'      => $branch['value'],
+							'condition' => $lower_boolean( $branch['condition'], $ast->alias()?->name() ?? $ast->table()->name(), null ),
+							'value'     => $branch['value'],
 						),
 						$item['case']['branches']
 					),
 					'else' => $item['case']['else'],
+					'predicate' => $item['case']['predicate'] ?? false,
 				),
 				'expression' => null === ( $item['expression'] ?? null ) ? null : $this->lower_scalar_expression( $item['expression'], $base_source, $flat_source, $bindings ),
 			),
@@ -343,9 +346,13 @@ final class WP_Markdown_Native_Query_Parser {
 	}
 
 	private function lower_predicate( WP_Markdown_Native_SQL_Predicate $predicate, ?string $base_source = null, array $bindings = array() ): WP_Markdown_Native_Query_Predicate {
-		$values = array_map( static fn( WP_Markdown_Native_SQL_Literal $literal ): int|string => $literal->value(), $predicate->values() );
+		$values = array_map( static fn( WP_Markdown_Native_SQL_Literal $literal ): int|string|null => $literal->value(), $predicate->values() );
 		if ( 'IN' === $predicate->operator() || 'NOT IN' === $predicate->operator() ) {
-			$values = array_values( array_unique( $values, SORT_REGULAR ) );
+			$has_null = in_array( null, $values, true );
+			$values = array_values( array_unique( array_filter( $values, static fn( $value ): bool => null !== $value ), SORT_REGULAR ) );
+			if ( $has_null ) {
+				$values[] = null;
+			}
 		}
 		return new WP_Markdown_Native_Query_Predicate(
 			$predicate->column()->name(),
@@ -419,9 +426,7 @@ final class WP_Markdown_Native_Query_Parser {
 				continue;
 			}
 			foreach ( $item['case']['branches'] as $branch ) {
-				foreach ( $branch['predicates'] as $predicate ) {
-					$columns = array_merge( $columns, $this->predicate_columns( $predicate ) );
-				}
+				$columns = array_merge( $columns, $branch['condition']->columns() );
 			}
 		}
 		foreach ( $ast->aggregates() as $aggregate ) {
@@ -631,10 +636,12 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			$equality = null;
 			$equality_index = null;
 			foreach ( $on_predicates as $index => $predicate ) {
-				if ( '=' === $predicate->operator() && null !== $predicate->comparison() ) {
+				if ( ! $predicate instanceof WP_Markdown_Native_SQL_Predicate ) {
+					$this->unsupported( $this->current() );
+				}
+				if ( null === $equality && '=' === $predicate->operator() && null !== $predicate->comparison() ) {
 					$equality = $predicate;
 					$equality_index = $index;
-					break;
 				}
 			}
 			$left = null === $equality ? null : $equality->column();
@@ -721,6 +728,9 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		$scalar_having = array();
 		if ( $this->match_keyword( 'HAVING' ) ) {
 			foreach ( $this->conjunction() as $predicate ) {
+				if ( $predicate instanceof WP_Markdown_Native_SQL_Subquery_Predicate ) {
+					$this->unsupported( $this->current() );
+				}
 				if ( $predicate instanceof WP_Markdown_Native_SQL_Scalar_Predicate ) { $scalar_having[] = $predicate; } else { $having[] = $predicate; }
 			}
 			if ( ! $grouped && array() !== $having ) {
@@ -750,10 +760,16 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			do {
 				$expression = null;
 				$parenthesized = $this->match_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-				$case = $this->match_keyword( 'CASE' ) ? $this->searched_case() : null;
+				$case = $this->match_keyword( 'CASE' ) ? $this->searched_case( true ) : null;
+				if ( null === $case && ( $parenthesized || $this->matches_function( 'EXISTS' ) ) ) {
+					$case = $this->predicate_order( $parenthesized );
+				}
 				$field = null;
 				if ( null !== $case ) {
-					$column = $case['branches'][0]['predicates'][0]->column();
+					if ( array() !== $aggregates || $count_all ) {
+						$this->unsupported( $this->current() );
+					}
+					$column = new WP_Markdown_Native_SQL_Identifier( '__case_order', $this->current()->sql_offset() );
 					if ( $parenthesized ) {
 						$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 					}
@@ -858,6 +874,11 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			// MySQL applies them to the complete UNION result. Parenthesized sources
 			// are parsed through source() and keep their branch-local clauses.
 			$union_orders = array() !== $union->union_orders() ? $union->union_orders() : $union->orders();
+			foreach ( $union_orders as $item ) {
+				if ( isset( $item['case'] ) ) {
+					$this->unsupported( $this->current() );
+				}
+			}
 			$union_limit = null !== $union->union_limit() ? $union->union_limit() : $union->limit();
 			$union_limit_offset = null !== $union->union_limit() ? $union->union_limit_offset() : $union->limit_offset();
 			$union = $union->without_order_limit();
@@ -1073,19 +1094,44 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		return new WP_Markdown_Native_SQL_Scalar_Expression( 'column', $this->identifier() );
 	}
 
-	/** @return array{branches:array<int,array{predicates:array<int,WP_Markdown_Native_SQL_Predicate>,value:int}>,else:int} */
-	private function searched_case(): array {
+	/** Try a predicate before falling back to the existing parenthesized scalar grammar. */
+	private function predicate_order( bool $parenthesized ): ?array {
+		$start = $this->current;
+		try {
+			$groups = $parenthesized ? $this->boolean_disjunction( true ) : $this->boolean_predicate_term( true );
+			return array(
+				'branches' => array( array( 'condition' => new WP_Markdown_Native_SQL_Boolean_Predicate( $groups ), 'value' => 1 ) ),
+				'else' => 0,
+				'predicate' => true,
+			);
+		} catch ( WP_Markdown_Native_SQL_Parse_Error $error ) {
+			if ( ! $parenthesized ) {
+				throw $error;
+			}
+			$this->current = $start;
+			return null;
+		}
+	}
+
+	private function searched_case( bool $order = false ): array {
 		$branches = array();
 		while ( $this->match_keyword( 'WHEN' ) ) {
-			$predicates = $this->disjunction();
-			if ( array() === $predicates ) {
-				$this->unsupported( $this->current() );
+			if ( $order ) {
+				$condition = array( 'condition' => new WP_Markdown_Native_SQL_Boolean_Predicate( $this->boolean_disjunction( true ) ) );
+			} else {
+				$predicates = $this->disjunction();
+				foreach ( $predicates as $predicate ) {
+					if ( ! $predicate instanceof WP_Markdown_Native_SQL_Predicate ) {
+						$this->unsupported( $this->current() );
+					}
+				}
+				if ( array() === $predicates ) {
+					$this->unsupported( $this->current() );
+				}
+				$condition = array( 'predicates' => $predicates );
 			}
 			$this->expect_keyword( 'THEN' );
-			$branches[] = array(
-				'predicates' => $predicates,
-				'value'      => $this->integer( 'overflow_scalar', 'mdi-native cannot decode an overflowing integer literal.' ),
-			);
+			$branches[] = $condition + array( 'value' => $this->integer( 'overflow_scalar', 'mdi-native cannot decode an overflowing integer literal.' ) );
 		}
 		if ( array() === $branches ) {
 			$this->unsupported( $this->current() );
@@ -1137,24 +1183,29 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			$groups[] = $this->conjunction( $arbitrary );
 		}
 		if ( $arbitrary && 1 < count( $groups ) ) {
+			foreach ( $groups as $group ) {
+				if ( array() === $group || array_filter( $group, static fn( $term ): bool => ! $term instanceof WP_Markdown_Native_SQL_Predicate ) ) {
+					$this->unsupported( $this->current() );
+				}
+			}
 			$alternatives = array_map( static fn( array $group ): WP_Markdown_Native_SQL_Predicate => 1 === count( $group ) ? $group[0] : new WP_Markdown_Native_SQL_Predicate( $group[0]->column(), 'AND', array(), $group ), $groups );
 			return array( new WP_Markdown_Native_SQL_Predicate( $alternatives[0]->column(), 'OR', array(), $alternatives ) );
 		}
 		return $this->coalesce_disjunction( $groups, $offset );
 	}
 
-	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate>> */
-	private function boolean_disjunction(): array {
-		$groups = $this->boolean_conjunction();
-		while ( $this->match_keyword( 'OR' ) ) { $groups = array_merge( $groups, $this->boolean_conjunction() ); }
+	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate>> */
+	private function boolean_disjunction( bool $order = false ): array {
+		$groups = $this->boolean_conjunction( $order );
+		while ( $this->match_keyword( 'OR' ) ) { $groups = array_merge( $groups, $this->boolean_conjunction( $order ) ); }
 		return $groups;
 	}
 
-	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate>> */
-	private function boolean_conjunction(): array {
-		$groups = $this->boolean_predicate_term();
+	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate>> */
+	private function boolean_conjunction( bool $order ): array {
+		$groups = $this->boolean_predicate_term( $order );
 		while ( $this->match_keyword( 'AND' ) ) {
-			$right = $this->boolean_predicate_term();
+			$right = $this->boolean_predicate_term( $order );
 			$combined = array();
 			foreach ( $groups as $left_group ) { foreach ( $right as $right_group ) { $combined[] = array_merge( $left_group, $right_group ); } }
 			$groups = $combined;
@@ -1162,32 +1213,35 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		return $groups;
 	}
 
-	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate>> */
-	private function boolean_predicate_term(): array {
+	/** @return array<int,array<int,WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate>> */
+	private function boolean_predicate_term( bool $order ): array {
 		if ( $this->match_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN ) ) {
-			$groups = $this->boolean_disjunction();
+			$groups = $this->boolean_disjunction( $order );
 			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 			return $groups;
 		}
-		if ( $this->match_keyword( 'EXISTS' ) ) {
-			$this->expect_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-			$query = $this->select( true );
-			if ( ! $query instanceof WP_Markdown_Native_SQL_Select ) {
-				$this->unsupported( $this->current() );
+		$not = $this->match_keyword( 'NOT' );
+		if ( $not || $this->match_keyword( 'EXISTS' ) ) {
+			if ( $not ) {
+				$this->expect_keyword( 'EXISTS' );
 			}
-			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-			return array( array( new WP_Markdown_Native_SQL_Subquery_Predicate( 'EXISTS', null, $query ) ) );
+			$this->expect_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
+			$query = $this->select_predicate_query();
+			return array( array( new WP_Markdown_Native_SQL_Subquery_Predicate( $not ? 'NOT EXISTS' : 'EXISTS', null, $query ) ) );
 		}
 		if ( WP_Markdown_Native_SQL_Token::INTEGER === $this->current()->type() && WP_Markdown_Native_SQL_Token::EQUALS === ( $this->tokens[ $this->current + 1 ] ?? null )?->type() ) {
 			$left = $this->integer( 'overflow_scalar', 'mdi-native cannot decode an overflowing integer literal.' );
 			$this->expect_type( WP_Markdown_Native_SQL_Token::EQUALS );
 			$right = $this->integer( 'overflow_scalar', 'mdi-native cannot decode an overflowing integer literal.' );
+			if ( $order ) {
+				return array( array( new WP_Markdown_Native_SQL_Scalar_Predicate( new WP_Markdown_Native_SQL_Scalar_Expression( 'literal', null, $left ), '=', new WP_Markdown_Native_SQL_Scalar_Expression( 'literal', null, $right ) ) ) );
+			}
 			if ( $left !== $right ) {
 				$this->contradiction = true;
 			}
 			return array( array() );
 		}
-		return array( array( $this->predicate() ) );
+		return array( array( $this->predicate( $order ) ) );
 	}
 
 	/** Factor conjuncts shared by every OR branch before preserving the residual OR. */
@@ -1371,24 +1425,9 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 			return $predicates;
 		}
-		if ( $this->match_keyword( 'NOT' ) ) {
-			$this->expect_keyword( 'EXISTS' );
-			$this->expect_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-			$query = $this->select( true );
-			if ( ! $query instanceof WP_Markdown_Native_SQL_Select ) {
-				$this->unsupported( $this->current() );
-			}
-			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-			return array( new WP_Markdown_Native_SQL_Subquery_Predicate( 'NOT EXISTS', null, $query ) );
-		}
-		if ( $this->match_keyword( 'EXISTS' ) ) {
-			$this->expect_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-			$query = $this->select( true );
-			if ( ! $query instanceof WP_Markdown_Native_SQL_Select ) {
-				$this->unsupported( $this->current() );
-			}
-			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-			return array( new WP_Markdown_Native_SQL_Subquery_Predicate( 'EXISTS', null, $query ) );
+		if ( $this->match_keyword( 'EXISTS' ) || $this->match_keyword( 'NOT' ) ) {
+			// Only WHERE and ORDER BY can bind a subquery predicate.
+			$this->unsupported( $this->current() );
 		}
 		if ( WP_Markdown_Native_SQL_Token::INTEGER === $this->current()->type() ) {
 			$offset = $this->current()->sql_offset();
@@ -1455,7 +1494,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			&& WP_Markdown_Native_SQL_Token::LEFT_PAREN === ( $this->tokens[ $this->current + 1 ] ?? null )?->type();
 	}
 
-	private function predicate(): WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate {
+	private function predicate( bool $order = false ): WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate {
 		// Keep the established indexed forms on their schema pushdown path.
 		if ( $this->matches_function( 'LOWER' ) ) {
 			return $this->lower_equality_predicate();
@@ -1513,10 +1552,10 @@ final class WP_Markdown_Native_Select_AST_Parser {
 				return $this->like_predicate( $column, 'NOT LIKE' );
 			}
 			$this->expect_keyword( 'IN' );
-			return $this->in_predicate( $column, 'NOT IN' );
+			return $this->in_predicate( $column, 'NOT IN', $order );
 		}
 		$this->expect_keyword( 'IN' );
-		return $this->in_predicate( $column, 'IN' );
+		return $this->in_predicate( $column, 'IN', $order );
 	}
 
 	private function comparison_predicate( WP_Markdown_Native_SQL_Identifier $column, string $operator ): WP_Markdown_Native_SQL_Predicate {
@@ -1526,18 +1565,35 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		return new WP_Markdown_Native_SQL_Predicate( $column, $operator, array( $this->literal() ) );
 	}
 
-	private function in_predicate( WP_Markdown_Native_SQL_Identifier $column, string $operator ): WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate {
+	private function in_predicate( WP_Markdown_Native_SQL_Identifier $column, string $operator, bool $order ): WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Subquery_Predicate {
 		$this->expect_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
 		if ( $this->match_keyword( 'SELECT' ) ) {
 			--$this->current;
-			$query = $this->select( true );
-			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
+			$query = $this->select_predicate_query();
 			return new WP_Markdown_Native_SQL_Subquery_Predicate( $operator, $column, $query );
 		}
-		$values = array( $this->literal() );
-		while ( $this->match_type( WP_Markdown_Native_SQL_Token::COMMA ) ) { $values[] = $this->literal(); }
+		$values = array();
+		do {
+			$offset = $this->current()->sql_offset();
+			$values[] = $order && $this->match_keyword( 'NULL' ) ? new WP_Markdown_Native_SQL_Literal( null, $offset ) : $this->literal();
+		} while ( $this->match_type( WP_Markdown_Native_SQL_Token::COMMA ) );
 		$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 		return new WP_Markdown_Native_SQL_Predicate( $column, $operator, $values );
+	}
+
+	private function select_predicate_query(): WP_Markdown_Native_SQL_Select {
+		$contradiction = $this->contradiction;
+		$this->contradiction = false;
+		try {
+			$query = $this->select( true );
+			if ( ! $query instanceof WP_Markdown_Native_SQL_Select ) {
+				$this->unsupported( $this->current() );
+			}
+			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
+			return $query;
+		} finally {
+			$this->contradiction = $contradiction;
+		}
 	}
 
 	private function signed_cast_predicate(): WP_Markdown_Native_SQL_Predicate {

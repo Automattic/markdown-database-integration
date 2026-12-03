@@ -26,7 +26,7 @@ final class WP_Markdown_Query_Request {
 }
 
 final class WP_Markdown_Native_Query_Predicate {
-	/** @param array<int,int|string> $values @param array<int,self> $any */
+	/** @param array<int,int|string|null> $values @param array<int,self> $any */
 	public function __construct(
 		private readonly string $column,
 		private readonly string $operator,
@@ -46,7 +46,7 @@ final class WP_Markdown_Native_Query_Predicate {
 		return $this->operator;
 	}
 
-	/** @return array<int,int|string> */
+	/** @return array<int,int|string|null> */
 	public function values(): array {
 		return $this->values;
 	}

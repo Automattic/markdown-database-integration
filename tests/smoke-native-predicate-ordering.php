@@ -60,6 +60,19 @@ $checks = array(
 	'JOIN predicate order ranks then sorts by joined date' => array( '5,4,1,2,3', "SELECT wp_items.* {$join} ORDER BY (wp_items.ID IN {$exact}) DESC, ed.start_datetime ASC, wp_items.ID ASC" ),
 	'calendar exact-search query ranks exact term first'   => array( '5,4,1,3', $calendar ),
 	'calendar query pages after ranking'                   => array( '4,1', str_replace( 'LIMIT 0, 20', 'LIMIT 1, 2', $calendar ) ),
+	'NOT IN subquery ranks nonmembers first'               => array( '3,2,1,5,4', "SELECT ID FROM wp_items ORDER BY (ID NOT IN {$exact}) DESC, ID DESC" ),
+	'multiple predicate keys sort in sequence'             => array( '4,5,3,1,2', "SELECT ID FROM wp_items ORDER BY (ID IN {$exact}) DESC, (ID = 3) DESC, ID ASC" ),
+	'OR combines comparison and subquery terms'            => array( '3,4,5,1,2', "SELECT ID FROM wp_items ORDER BY (ID = 3 OR ID IN {$exact}) DESC, ID ASC" ),
+	'DISTINCT removes joined duplicates before paging'    => array( '4,3', 'SELECT DISTINCT wp_items.ID FROM wp_items INNER JOIN wp_rel tr ON wp_items.ID >= tr.object_id AND tr.term_taxonomy_id IN (10,11) INNER JOIN wp_dates ed ON wp_items.ID = ed.post_id ORDER BY (wp_items.ID IN (4,5)) DESC, ed.start_datetime, wp_items.ID LIMIT 1,2' ),
+	'unknown sorts before false and true'                  => array( '1,3,5,4,2', 'SELECT ID FROM wp_items ORDER BY ((ID IN (2, NULL) AND ID <> 4)) ASC, ID ASC' ),
+	'NOT IN with NULL sorts unknown before false'          => array( '1,3,4,5,2', 'SELECT ID FROM wp_items ORDER BY (ID NOT IN (2, NULL)), ID ASC' ),
+	'NOT IN subquery preserves NULL for nonmembers'         => array( '5,2,1,4,3', 'SELECT ID FROM wp_items ORDER BY (ID NOT IN (SELECT tr.object_id FROM wp_items i LEFT JOIN wp_rel tr ON i.ID = tr.object_id WHERE i.ID IN (1,3,4))), ID DESC' ),
+	'CASE treats unknown as not matched'                   => array( '2,5,4,3,1', 'SELECT ID FROM wp_items ORDER BY CASE WHEN ID IN (2, NULL) THEN 0 ELSE 1 END, ID DESC' ),
+	'JOIN EXISTS binds the joined alias'                   => array( '5,4', "SELECT wp_items.ID {$join} ORDER BY EXISTS (SELECT 1 FROM wp_rel tr WHERE tr.object_id = ed.post_id AND tr.term_taxonomy_id IN (10)) DESC, ed.start_datetime ASC LIMIT 2" ),
+	'JOIN CASE evaluates a subquery and a joined column'    => array( '5,1', "SELECT wp_items.ID {$join} ORDER BY CASE WHEN ed.post_id IN {$exact} AND ed.post_id <> 4 THEN 0 ELSE 1 END, ed.start_datetime LIMIT 2" ),
+	'LEFT JOIN yields unknown for an absent right row'     => array( '1,2,4,5,3', 'SELECT wp_items.ID FROM wp_items LEFT JOIN wp_rel tr ON wp_items.ID = tr.object_id ORDER BY (tr.term_taxonomy_id = 11), wp_items.ID' ),
+	'IN rejects a multi-column subquery'                   => array( 'unsupported:unsupported_subquery_shape', 'SELECT ID FROM wp_items ORDER BY (ID IN (SELECT object_id, term_taxonomy_id FROM wp_rel))' ),
+	'correlated execution failures remain diagnostics'     => array( 'unsupported:unsupported_table', 'SELECT ID FROM wp_items ORDER BY EXISTS (SELECT 1 FROM wp_missing m WHERE m.ID = wp_items.ID)' ),
 );
 
 $failed = false;

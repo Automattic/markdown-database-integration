@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.15.7] - 2026-12-03
+
+### Fixed
+- support boolean predicates as ORDER BY keys
+
 ## [0.15.6] - 2026-11-06
 
 ### Fixed

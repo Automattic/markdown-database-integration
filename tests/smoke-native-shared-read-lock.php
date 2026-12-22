@@ -9,7 +9,8 @@
  * database connection". Reads now hold the lock shared; writers still exclude
  * them for a whole statement or transaction (see
  * smoke-native-transaction-read-isolation.php), and an abandoned journal still
- * gets recovered before anything is read.
+ * gets recovered before anything is read. Readers and writers take the lock in
+ * turn, so a process that keeps retaking it cannot starve the others.
  */
 
 declare( strict_types=1 );
@@ -28,6 +29,19 @@ if ( isset( $argv[1], $argv[2] ) && 'hold-read' === $argv[1] ) {
 		usleep( 10000 );
 	}
 	$journal->finish_read();
+	exit( 0 );
+}
+
+if ( isset( $argv[1], $argv[2] ) && 'retake-write' === $argv[1] ) {
+	// Retake the lock the moment it is released, like a busy background job.
+	$journal = new WP_Markdown_Native_Transaction_Journal( $argv[2] );
+	for ( $hold = 0; $hold < 600 && ! is_file( $argv[2] . '/release-busy' ); ++$hold ) {
+		if ( true === $journal->begin_write() ) {
+			file_put_contents( $argv[2] . '/busy-holding', '1' );
+			usleep( 50000 );
+			$journal->finish_write();
+		}
+	}
 	exit( 0 );
 }
 
@@ -82,11 +96,32 @@ file_put_contents(
 $recovering_read = $query( WP_Markdown_Native_Runtime_Factory::runtime( $root ), 'SELECT label FROM wp_records WHERE id = 1' );
 $journals_left   = glob( $root . '/_journal/native-transaction-*.json' ) ?: array();
 
+// 4. A process that keeps retaking the lock cannot starve readers or writers.
+$busy = proc_open( array( PHP_BINARY, __FILE__, 'retake-write', $root ), array( 0 => array( 'pipe', 'r' ), 1 => array( 'pipe', 'w' ), 2 => array( 'pipe', 'w' ) ), $busy_pipes );
+for ( $attempt = 0; $attempt < 500 && ! is_file( $root . '/busy-holding' ); ++$attempt ) {
+	usleep( 10000 );
+}
+$admitted = is_file( $root . '/busy-holding' );
+$waiter   = new WP_Markdown_Native_Transaction_Journal( $root );
+$started  = microtime( true );
+for ( $round = 0; $round < 10 && $admitted; ++$round ) {
+	usleep( 5000 ); // Let the busy process retake the lock first.
+	$admitted = true === $waiter->begin_read();
+	$waiter->finish_read();
+	usleep( 5000 );
+	$admitted = $admitted && true === $waiter->begin_write();
+	$waiter->finish_write();
+}
+$turns_ms = ( microtime( true ) - $started ) * 1000;
+file_put_contents( $root . '/release-busy', '1' );
+proc_close( $busy );
+
 $checks = array(
 	'a read does not wait behind another shared reader'        => $holding && $read->succeeded() && 'base' === ( $read->wpdb_state()['last_result'][0]->label ?? null ) && $read_ms < 1000,
 	'a write still succeeds once shared readers leave'         => 1 === $write->return_value() && 5000000 === $wait_constant,
 	'locking and mutating statements keep the exclusive path'  => $classified,
 	'a read recovers an abandoned journal before reading'      => array() === $journals_left && 'written' === ( $recovering_read->wpdb_state()['last_result'][0]->label ?? null ),
+	'a process retaking the lock does not starve the others'   => $admitted && $turns_ms < 4000,
 );
 
 $failed = false;
@@ -95,7 +130,7 @@ foreach ( $checks as $label => $passed ) {
 	$failed = $failed || ! $passed;
 }
 if ( $failed ) {
-	printf( "read %.1f ms holding=%s read=%s write=%s recovering=%s journals=%d\n", $read_ms, var_export( $holding, true ), json_encode( $read->wpdb_state()['last_result'] ?? null ), var_export( $write->return_value(), true ), json_encode( $recovering_read->wpdb_state()['last_result'] ?? $recovering_read->diagnostic() ), count( $journals_left ) );
+	printf( "read %.1f ms holding=%s read=%s write=%s recovering=%s journals=%d turns=%.1f ms\n", $read_ms, var_export( $holding, true ), json_encode( $read->wpdb_state()['last_result'] ?? null ), var_export( $write->return_value(), true ), json_encode( $recovering_read->wpdb_state()['last_result'] ?? $recovering_read->diagnostic() ), count( $journals_left ), $turns_ms );
 }
 
 $files = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::CHILD_FIRST );

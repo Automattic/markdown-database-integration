@@ -18,7 +18,9 @@ final class WP_Markdown_Native_Transaction_Journal {
 	private const JOURNAL_SUFFIX    = '.json';
 	private const CLAIM_SUFFIX      = '.lock';
 	private const WRITE_LOCK_SUFFIX = '-write.lock';
+	private const TURN_LOCK_SUFFIX   = '-turn.lock';
 	private const WRITE_LOCK_WAIT_US = 5000000;
+	private const LOCK_POLL_US       = 2000;
 
 	private string $state_root;
 	/** @var list<string> Trusted canonical roots supplied by the runtime factory. */
@@ -117,8 +119,9 @@ final class WP_Markdown_Native_Transaction_Journal {
 
 	/**
 	 * Serialize canonical writes before a mutation reads its pre-image or
-	 * allocates an identifier. Lock order is root transaction lock, then the
-	 * narrower statement/table lock; recovery uses this same root lock.
+	 * allocates an identifier. Lock order is turn lock, then root transaction
+	 * lock, then the narrower statement/table lock; recovery uses this same
+	 * root lock. The turn lock is never requested while the root lock is held.
 	 */
 	public function begin_write(): true|string {
 		if ( null !== $this->write_lock ) {
@@ -149,30 +152,65 @@ final class WP_Markdown_Native_Transaction_Journal {
 
 	/** Acquire the stable root lock without attempting recovery recursively. */
 	private function acquire_write_lock(): true|string {
+		$handle = $this->acquire_root_lock( LOCK_EX );
+		if ( is_string( $handle ) ) {
+			return $handle;
+		}
+		$this->write_lock = $handle;
+		return true;
+	}
+
+	/**
+	 * Take the root lock in turn, shared or exclusive.
+	 *
+	 * Only the process holding the turn lock may wait for the root lock, so a
+	 * process that keeps retaking the root lock queues behind whoever is already
+	 * waiting. The turn lock is released as soon as that wait ends, and the
+	 * kernel releases it if the waiter dies. One deadline covers both waits.
+	 *
+	 * @param 1|2 $mode LOCK_SH or LOCK_EX.
+	 * @return resource|string The locked root handle, or why it was refused.
+	 */
+	private function acquire_root_lock( int $mode ) {
+		if ( null !== $this->write_lock || null !== $this->read_lock ) {
+			// Waiting on our own hold would keep the turn from everyone else.
+			return 'The canonical transaction write lock is already held.';
+		}
 		$directory = $this->journal_directory();
 		if ( false === $directory ) {
 			return 'The canonical transaction lock directory is unsafe or could not be created.';
 		}
-		$lock_path = $directory . DIRECTORY_SEPARATOR . self::JOURNAL_PREFIX . self::WRITE_LOCK_SUFFIX;
-		if ( is_link( $lock_path ) ) {
-			return 'The canonical transaction write lock path is unsafe.';
+		$handles = array();
+		foreach ( array( self::TURN_LOCK_SUFFIX, self::WRITE_LOCK_SUFFIX ) as $suffix ) {
+			$lock_path = $directory . DIRECTORY_SEPARATOR . self::JOURNAL_PREFIX . $suffix;
+			if ( is_link( $lock_path ) ) {
+				return 'The canonical transaction write lock path is unsafe.';
+			}
+			$handle = $this->open_safe_lock( $lock_path );
+			if ( false === $handle ) {
+				return 'The canonical transaction write lock could not be opened.';
+			}
+			$handles[] = $handle;
 		}
-		$handle = $this->open_safe_lock( $lock_path );
-		if ( false === $handle ) {
-			return 'The canonical transaction write lock could not be opened.';
-		}
+		list( $turn, $root ) = $handles;
+
 		$deadline = hrtime( true ) + ( self::WRITE_LOCK_WAIT_US * 1000 );
 		$this->waited_for_write_lock = false;
-		do {
-			if ( flock( $handle, LOCK_EX | LOCK_NB ) ) {
-				$this->write_lock = $handle;
-				return true;
+		try {
+			foreach ( array( array( $turn, LOCK_EX ), array( $root, $mode ) ) as list( $handle, $operation ) ) {
+				while ( ! flock( $handle, $operation | LOCK_NB ) ) {
+					$this->waited_for_write_lock = true;
+					if ( hrtime( true ) >= $deadline ) {
+						return 'The canonical transaction write lock timed out.';
+					}
+					usleep( self::LOCK_POLL_US );
+				}
 			}
-			$this->waited_for_write_lock = true;
-			usleep( 10000 );
-		} while ( hrtime( true ) < $deadline );
-		fclose( $handle );
-		return 'The canonical transaction write lock timed out.';
+			return $root;
+		} finally {
+			// Handles that are not returned close when they leave scope.
+			flock( $turn, LOCK_UN );
+		}
 	}
 
 	/**
@@ -241,28 +279,11 @@ final class WP_Markdown_Native_Transaction_Journal {
 		if ( null !== $this->write_lock || null !== $this->read_lock || $this->active || $this->recovery_required ) {
 			return $this->begin_write();
 		}
-		$directory = $this->journal_directory();
-		if ( false === $directory ) {
-			return 'The canonical transaction lock directory is unsafe or could not be created.';
+		$handle = $this->acquire_root_lock( LOCK_SH );
+		if ( is_string( $handle ) ) {
+			return $handle;
 		}
-		$lock_path = $directory . DIRECTORY_SEPARATOR . self::JOURNAL_PREFIX . self::WRITE_LOCK_SUFFIX;
-		if ( is_link( $lock_path ) ) {
-			return 'The canonical transaction write lock path is unsafe.';
-		}
-		$handle = $this->open_safe_lock( $lock_path );
-		if ( false === $handle ) {
-			return 'The canonical transaction write lock could not be opened.';
-		}
-		$deadline = hrtime( true ) + ( self::WRITE_LOCK_WAIT_US * 1000 );
-		$this->waited_for_write_lock = false;
-		while ( ! flock( $handle, LOCK_SH | LOCK_NB ) ) {
-			$this->waited_for_write_lock = true;
-			if ( hrtime( true ) >= $deadline ) {
-				fclose( $handle );
-				return 'The canonical transaction write lock timed out.';
-			}
-			usleep( 10000 );
-		}
+		$directory = dirname( $this->journal_path() );
 		if ( array() !== ( glob( $directory . DIRECTORY_SEPARATOR . self::JOURNAL_PREFIX . '*' . self::JOURNAL_SUFFIX ) ?: array() ) ) {
 			flock( $handle, LOCK_UN );
 			fclose( $handle );

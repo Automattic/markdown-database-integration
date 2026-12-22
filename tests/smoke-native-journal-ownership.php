@@ -104,6 +104,12 @@ $unsafe_lock = $hardlinked ? ( new WP_Markdown_Native_Transaction_Journal( $root
 @unlink( $lock_path );
 $fifo_lock = function_exists( 'posix_mkfifo' ) && @posix_mkfifo( $lock_path, 0600 );
 $unsafe_fifo_lock = $fifo_lock ? ( new WP_Markdown_Native_Transaction_Journal( $root ) )->begin_write() : null;
+@unlink( $lock_path );
+$turn_path = $root . '/_journal/native-transaction--turn.lock';
+@unlink( $turn_path );
+$turn_alias = @symlink( $lock_target, $turn_path );
+$unsafe_turn_write = ( new WP_Markdown_Native_Transaction_Journal( $root ) )->begin_write();
+$unsafe_turn_read = ( new WP_Markdown_Native_Transaction_Journal( $root ) )->begin_read();
 
 $checks = array(
 	'a running transaction writes an owned journal' => 1 === count( $journals ),
@@ -119,6 +125,7 @@ $checks = array(
 	'active writer retries an earlier unsafe-claim recovery failure' => true === $third_unsafe_claim,
 	'hardlinked root lock is rejected' => ! $hardlinked || true !== $unsafe_lock,
 	'nonregular root lock is rejected' => ! $fifo_lock || true !== $unsafe_fifo_lock,
+	'aliased turn lock is rejected' => ! $turn_alias || ( true !== $unsafe_turn_write && true !== $unsafe_turn_read ),
 );
 
 mdi_native_journal_remove_tree( $root );

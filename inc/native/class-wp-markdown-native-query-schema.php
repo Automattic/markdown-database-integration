@@ -224,6 +224,10 @@ final class WP_Markdown_Native_Table_Schema {
 	}
 
 	public function supports_predicate( WP_Markdown_Native_Query_Predicate $predicate ): bool {
+		if ( null !== $predicate->comparison_column() ) {
+			// matches() compares a column with literals; only a JOIN compares two columns.
+			return false;
+		}
 		if ( 'FALSE' === $predicate->operator() ) {
 			return $this->has_column( $predicate->column() );
 		}

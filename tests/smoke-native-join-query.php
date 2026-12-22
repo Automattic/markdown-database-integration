@@ -207,6 +207,8 @@ $multiplicity = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( '
 $chained_outer = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label, s.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id LEFT JOIN wp_multiplicity_right s ON r.left_id=s.left_id' ) );
 $non_equality_left = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id > r.left_id' ) );
 $or_on = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( "SELECT l.id, r.label FROM wp_multiplicity_left l JOIN wp_multiplicity_right r ON l.id=r.left_id OR r.label='other'" ) );
+$search_score = "CASE WHEN r.label LIKE '%!i%' ESCAPE '!' THEN 1 ELSE 0 END";
+$search_join = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( "SELECT r.label, {$search_score} AS score FROM wp_multiplicity_left AS l INNER JOIN wp_multiplicity_right AS r ON l.id < r.left_id OR l.id = r.left_id WHERE l.id IN (1) AND ({$search_score} > 0 OR r.label LIKE 'O%' ESCAPE '!') ORDER BY score DESC, r.row_id DESC" ) );
 $scalar_join = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( "SELECT l.id, CONCAT(r.label, '!') AS marked FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id WHERE LENGTH(r.label) > 5 ORDER BY LENGTH(r.label) DESC LIMIT 1" ) );
 $fanout_registry = new WP_Markdown_Native_Table_Registry();
 $fanout_registry->register( 'wp_fanout_left', $multiplicity_left_schema, new MDI_Native_Join_Array_Provider( array( array( 'id' => 1 ) ), $multiplicity_left_schema ) );
@@ -370,6 +372,10 @@ $checks = array(
 	'scalar WHERE, projection, hidden ORDER BY, and LIMIT share the joined row stage' => array(
 		array( 'id' => '1', 'marked' => 'second!' ),
 	) === array_map( 'get_object_vars', $scalar_join->wpdb_state()['last_result'] ),
+	'a CASE score filters inside OR and orders by its alias' => array(
+		array( 'label' => 'first', 'score' => '1' ),
+		array( 'label' => 'other', 'score' => '0' ),
+	) === array_map( 'get_object_vars', $search_join->wpdb_state()['last_result'] ),
 	'unknown JOIN aliases fail closed' => false === $unknown_alias->return_value()
 		&& 'unsupported_column' === ( $unknown_alias->diagnostic()['reason'] ?? null ),
 );

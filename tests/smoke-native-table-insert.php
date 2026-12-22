@@ -59,7 +59,16 @@ $ascii_lookup = $runtime->execute( new WP_Markdown_Query_Request( "SELECT name F
 $unicode_lookup = $runtime->execute( new WP_Markdown_Query_Request( "SELECT name FROM wp_plugin_unique_names WHERE name = 'Café'" ) );
 $scope_lookup = $runtime->execute( new WP_Markdown_Query_Request( "SELECT agent_slug FROM wp_plugin_unique_scope WHERE agent_slug = 'admin' AND owner_id = 1 AND instance_key_hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'" ) );
 
+$runtime->execute( new WP_Markdown_Query_Request( 'CREATE TABLE wp_written (id bigint unsigned NOT NULL, a bigint NULL, b varchar(20) NULL, c bigint NULL, PRIMARY KEY (id))' ) );
+$runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_written (id, a, b, c) VALUES (1, NULLIF(0, 0), NULLIF('', ''), CASE WHEN 0 = 1 THEN 0 ELSE NULL END), (2, NULLIF(7, 0), NULLIF('a', ''), CASE WHEN 1 = 1 THEN 9 ELSE NULL END)" ) );
+$runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_written (id) VALUES (1) ON DUPLICATE KEY UPDATE a = NULLIF(5, 0), b = CASE WHEN 0 = 1 THEN 'x' ELSE 'y' END" ) );
+$runtime->execute( new WP_Markdown_Query_Request( "UPDATE wp_written SET a = NULLIF(-1, -1), c = NULLIF(3, -1) WHERE id = 2" ) );
+$written = $runtime->execute( new WP_Markdown_Query_Request( 'SELECT a, b, c FROM wp_written ORDER BY id' ) );
+$computed = $runtime->execute( new WP_Markdown_Query_Request( 'INSERT INTO wp_written (id, a) VALUES (3, NULLIF(RAND(), 1))' ) );
+
 $checks = array(
+	'INSERT, upsert, and UPDATE store constant NULLIF and CASE values' => array( array( 'a' => '5', 'b' => 'y', 'c' => null ), array( 'a' => null, 'b' => 'a', 'c' => '3' ) ) === $written->corpus_result()['rows'],
+	'a non-constant written expression fails closed' => 'unsupported_mutation_expression' === ( $computed->diagnostic()['reason'] ?? null ),
 	'generic INSERT fills defaults and applies MySQL zero auto-increment semantics' => 1 === $first->return_value()
 		&& 1 === $first->wpdb_state()['insert_id']
 		&& 1 === $first->wpdb_state()['rows_affected'],

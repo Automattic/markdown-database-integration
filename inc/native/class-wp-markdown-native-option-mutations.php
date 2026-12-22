@@ -8,7 +8,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class WP_Markdown_Native_Option_Mutation {
 	/**
 	 * @param array{option_value?:string,autoload?:string} $values
-	 * @param array{option_value?:string,autoload?:string} $upsert_values
+	 * @param array<string,string|WP_Markdown_Native_Query_Scalar_Expression> $upsert_values Assignments in statement order.
 	 */
 	public function __construct(
 		private readonly string $operation,
@@ -57,7 +57,7 @@ final class WP_Markdown_Native_Option_Mutation {
 		return $this->expected_option_value_is_binary;
 	}
 
-	/** @return array{option_value?:string,autoload?:string} */
+	/** @return array<string,string|WP_Markdown_Native_Query_Scalar_Expression> */
 	public function upsert_values(): array {
 		return $this->upsert_values;
 	}
@@ -159,7 +159,11 @@ final class WP_Markdown_Native_Option_Mutation_Parser {
 					$assignments[ $target ] = (string) $this->current()->value();
 					++$this->position;
 				} else {
-					return $this->failure( 'unsupported_option_upsert', 'mdi-native requires deterministic option upsert assignments.' );
+					$value = 'option_name' === $target ? null : $this->conditional_value( $table );
+					if ( null === $value || array( $target ) !== $value->columns() ) {
+						return $this->failure( 'unsupported_option_upsert', 'mdi-native requires deterministic option upsert assignments.' );
+					}
+					$assignments[ $target ] = $value;
 				}
 				$assigned[ $target ] = true;
 				if ( WP_Markdown_Native_SQL_Token::COMMA !== $this->current()->type() ) {
@@ -179,6 +183,18 @@ final class WP_Markdown_Native_Option_Mutation_Parser {
 				)
 			);
 		}
+	}
+
+	/** Parse a conditional assignment, or report that the value is anything else. */
+	private function conditional_value( string $table ): ?WP_Markdown_Native_Query_Scalar_Expression {
+		$parser = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
+		try {
+			$value = $parser->upsert_value( $table );
+		} catch ( WP_Markdown_Native_SQL_Parse_Error ) {
+			return null;
+		}
+		$this->position = $parser->position();
+		return $value instanceof WP_Markdown_Native_Query_Scalar_Expression && 'IF' === $value->kind() && array() !== $value->branches() ? $value : null;
 	}
 
 	private function parse_update( WP_Markdown_Query_Request $request ): WP_Markdown_Native_Option_Mutation|WP_Markdown_Query_Result {
@@ -488,7 +504,7 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 			$row = ! $mutation->is_insert() && ! $mutation->is_upsert()
 				? array_merge( $existing['row'], $values )
 				: ( $mutation->is_upsert() && null !== $existing
-					? array_merge( $existing['row'], $mutation->upsert_values() )
+					? $this->upserted_row( $existing['row'], $mutation )
 					: array(
 					'option_id'    => $option_id,
 					'option_name'  => $mutation->option_name(),
@@ -521,6 +537,17 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 			flock( $lock, LOCK_UN );
 			fclose( $lock );
 		}
+	}
+
+	/** Apply duplicate-key assignments to the row read under the mutation lock. @param array<string,mixed> $row @return array<string,mixed> */
+	private function upserted_row( array $row, WP_Markdown_Native_Option_Mutation $mutation ): array {
+		$inserted = array( WP_Markdown_Native_Select_AST_Parser::INSERTED_SOURCE => $mutation->values() );
+		foreach ( $mutation->upsert_values() as $column => $value ) {
+			$row[ $column ] = $value instanceof WP_Markdown_Native_Query_Scalar_Expression
+				? WP_Markdown_Native_Scalar_Evaluator::evaluate( $value, $row + $inserted, $this->schema )
+				: $value;
+		}
+		return $row;
 	}
 
 	/**

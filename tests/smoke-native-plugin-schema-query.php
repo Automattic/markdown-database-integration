@@ -121,6 +121,8 @@ $show_column = $runtime->execute( new WP_Markdown_Query_Request( "SHOW COLUMNS F
 $show_full_columns = $runtime->execute( new WP_Markdown_Query_Request( 'SHOW FULL COLUMNS FROM wp_plugin_jobs' ) );
 $show_full_missing = $runtime->execute( new WP_Markdown_Query_Request( 'SHOW FULL COLUMNS FROM wp_missing' ) );
 $show_indexes = $runtime->execute( new WP_Markdown_Query_Request( 'SHOW INDEX FROM `wp_plugin_jobs`' ) );
+$index_names = static fn( string $where ): array => array_column( $runtime->execute( new WP_Markdown_Query_Request( "SHOW INDEX FROM `wp_plugin_jobs` WHERE {$where}" ) )->wpdb_state()['last_result'], 'Key_name' );
+$unsupported_index_filter = $runtime->execute( new WP_Markdown_Query_Request( "SHOW INDEX FROM wp_plugin_jobs WHERE Key_name NOT IN ('PRIMARY')" ) );
 $information_columns = $runtime->execute( new WP_Markdown_Query_Request( "SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, CHARACTER_MAXIMUM_LENGTH, COLUMN_DEFAULT, IS_NULLABLE, DATA_TYPE, COLUMN_TYPE, COLUMN_KEY, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'wordpress' AND TABLE_NAME IN ('wp_plugin_jobs', 'wp_inline_items') AND COLUMN_NAME IN ('id', 'owner_id', 'status', 'value')" ) );
 $absent_information_schema = $runtime->execute( new WP_Markdown_Query_Request( "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'absent_schema' AND TABLE_NAME = 'wp_plugin_jobs'" ) );
 $contradictory_information_tables = $runtime->execute( new WP_Markdown_Query_Request( "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'wp_plugin_jobs' AND TABLE_NAME = 'wp_inline_items'" ) );
@@ -170,6 +172,9 @@ $checks = array(
 		$show_indexes->wpdb_state()['last_result']
 	)
 		&& array( '0', '1' ) === array_map( static fn( object $row ): string => $row->Non_unique, $show_indexes->wpdb_state()['last_result'] ),
+	'index introspection filters by a case-insensitive name list' => array( 'PRIMARY', 'owner_id' ) === $index_names( "Key_name IN ('primary', 'owner_id', 'absent')" )
+		&& array( 'owner_id' ) === $index_names( "Key_name IN ('PRIMARY', 'owner_id') AND Column_name = 'owner_id'" )
+		&& false === $unsupported_index_filter->return_value(),
 	'bounded information_schema reads derive column metadata from registered DDL' => array( 'wp_plugin_jobs', 'wp_plugin_jobs', 'wp_plugin_jobs', 'wp_inline_items', 'wp_inline_items' ) === array_map( static fn( object $row ): string => $row->TABLE_NAME, $information_columns->wpdb_state()['last_result'] )
 		&& array( 'id', 'owner_id', 'status', 'id', 'value' ) === array_map( static fn( object $row ): string => $row->COLUMN_NAME, $information_columns->wpdb_state()['last_result'] )
 		&& 'PRI' === ( $information_columns->wpdb_state()['last_result'][0]->COLUMN_KEY ?? null )

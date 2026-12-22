@@ -31,6 +31,9 @@ final class WP_Markdown_Native_Post_Mutation_Runtime {
 		if ( $insert instanceof WP_Markdown_Query_Result ) {
 			return $insert;
 		}
+		if ( null !== $insert->unless_exists() && null !== $insert->upsert_assignments() ) {
+			return $this->failure( 'unsupported_grammar', 'mdi-native cannot combine a conditional post INSERT with ON DUPLICATE KEY UPDATE.' );
+		}
 		$bound = $this->posts_table( $insert->table(), $request->table_prefix() );
 		if ( $bound instanceof WP_Markdown_Query_Result ) {
 			return $bound;

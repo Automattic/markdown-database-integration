@@ -6,7 +6,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 final class WP_Markdown_Native_Schema_Query {
-	/** @param array<string,string> $predicates */
+	/** @param array<int,array{column:string,values:array<int,string>}> $predicates */
 	public function __construct(
 		private readonly string $operation,
 		private readonly ?string $table = null,
@@ -32,7 +32,7 @@ final class WP_Markdown_Native_Schema_Query {
 		return $this->pattern;
 	}
 
-	/** @return array<string,string> */
+	/** @return array<int,array{column:string,values:array<int,string>}> */
 	public function predicates(): array {
 		return $this->predicates;
 	}
@@ -71,11 +71,7 @@ final class WP_Markdown_Native_Schema_Introspection_Parser {
 					$this->word( 'WHERE' );
 					$this->identifier();
 					$this->word( 'IN' );
-					$this->type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-					do {
-						$names[] = $this->string();
-					} while ( $this->match_type( WP_Markdown_Native_SQL_Token::COMMA ) );
-					$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
+					$names = $this->string_list();
 				}
 				$this->end();
 				return new WP_Markdown_Native_Schema_Query( $operation, null, $pattern, array(), $names );
@@ -142,7 +138,7 @@ final class WP_Markdown_Native_Schema_Introspection_Parser {
 		}
 	}
 
-	/** @return array<string,string> */
+	/** @return array<int,array{column:string,values:array<int,string>}> */
 	private function index_predicates(): array {
 		$predicates = array();
 		do {
@@ -150,18 +146,34 @@ final class WP_Markdown_Native_Schema_Introspection_Parser {
 			if ( ! in_array( $column, array( 'key_name', 'column_name' ), true ) ) {
 				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $this->current()->sql_offset(), 'Expected Key_name or Column_name.' );
 			}
-			$token = $this->current();
-			if ( WP_Markdown_Native_SQL_Token::EQUALS !== $token->type() ) {
-				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $token->sql_offset(), 'Expected = in SHOW INDEX WHERE.' );
+			if ( $this->is_word( 'IN' ) ) {
+				$this->word( 'IN' );
+				$values = $this->string_list();
+			} else {
+				$this->type( WP_Markdown_Native_SQL_Token::EQUALS );
+				$values = array( $this->string() );
 			}
-			++$this->position;
-			$predicates[ $column ] = $this->string();
+			$predicates[] = array(
+				'column' => $column,
+				'values' => $values,
+			);
 			if ( ! $this->is_word( 'AND' ) ) {
 				break;
 			}
 			$this->word( 'AND' );
 		} while ( true );
 		return $predicates;
+	}
+
+	/** @return array<int,string> */
+	private function string_list(): array {
+		$this->type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
+		$values = array();
+		do {
+			$values[] = $this->string();
+		} while ( $this->match_type( WP_Markdown_Native_SQL_Token::COMMA ) );
+		$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
+		return $values;
 	}
 
 	private function identifier(): string {
@@ -530,7 +542,7 @@ final class WP_Markdown_Native_Schema_Introspection {
 
 	/**
 	 * @param array{columns:array<string,array<string,mixed>>,indexes:array<int,array<string,mixed>>} $definition
-	 * @param array<string,string> $predicates
+	 * @param array<int,array{column:string,values:array<int,string>}> $predicates
 	 */
 	private function indexes( string $table, array $definition, array $predicates ): WP_Markdown_Query_Result {
 		$rows = array();
@@ -545,11 +557,11 @@ final class WP_Markdown_Native_Schema_Introspection {
 					'Sub_part'     => null === $column['length'] ? null : (string) $column['length'],
 					'Index_type'   => 'BTREE',
 				);
-				if ( isset( $predicates['key_name'] ) && 0 !== strcasecmp( (string) $row['Key_name'], $predicates['key_name'] ) ) {
-					continue;
-				}
-				if ( isset( $predicates['column_name'] ) && 0 !== strcasecmp( (string) $row['Column_name'], $predicates['column_name'] ) ) {
-					continue;
+				foreach ( $predicates as $predicate ) {
+					$value = strtolower( (string) $row[ ucfirst( $predicate['column'] ) ] );
+					if ( ! in_array( $value, array_map( 'strtolower', $predicate['values'] ), true ) ) {
+						continue 2;
+					}
 				}
 				$rows[] = $row;
 			}

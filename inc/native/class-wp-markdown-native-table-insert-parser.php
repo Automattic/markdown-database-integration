@@ -72,8 +72,8 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			}
 			$upsert_assignments = null;
 			if ( 0 === strcasecmp( 'ON', (string) $this->current()->value() ) ) {
-				if ( $replace || $ignore_duplicate || null !== $unless_exists ) {
-					throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $this->current()->sql_offset(), 'mdi-native cannot combine INSERT IGNORE or INSERT SELECT FROM DUAL with ON DUPLICATE KEY UPDATE.' );
+				if ( $replace || $ignore_duplicate ) {
+					throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $this->current()->sql_offset(), 'mdi-native cannot combine REPLACE or INSERT IGNORE with ON DUPLICATE KEY UPDATE.' );
 				}
 				$upsert_assignments = $this->upsert_assignments( $table );
 			}
@@ -460,7 +460,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		return array_values( $columns );
 	}
 
-	/** @return array<int,array{target:string,kind:string,source:?string,value:int|string|null|WP_Markdown_Native_Query_Scalar_Expression}> */
+	/** @return array<int,array{target:string,value:int|string|null|WP_Markdown_Native_Query_Scalar_Expression}> */
 	private function upsert_assignments( string $table ): array {
 		$this->word( 'ON' );
 		$this->word( 'DUPLICATE' );
@@ -470,29 +470,13 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		do {
 			$target = $this->identifier();
 			$this->type( WP_Markdown_Native_SQL_Token::EQUALS );
-			$source = null;
-			$value = null;
-			if ( $this->is_word( 'VALUES' ) ) {
-				$this->word( 'VALUES' );
-				$this->type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-				$source = $this->identifier();
-				$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-				$kind = 'inserted';
-			} else {
-				$parser = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
-				$expression = $parser->scalar_value();
-				$this->position = $parser->position();
-				foreach ( $expression->columns() as $column ) {
-					if ( null !== $column->qualifier() && 0 !== strcasecmp( $table, $column->qualifier() ) ) {
-						throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_mutation_column', $column->sql_offset(), 'A duplicate-key expression must reference its target table.' );
-					}
-				}
-				$value = 'literal' === $expression->kind()
-					? $expression->literal()
-					: ( new WP_Markdown_Native_Query_Parser() )->lower_scalar_expression( $expression, null, $table );
-				$kind = $value instanceof WP_Markdown_Native_Query_Scalar_Expression ? 'expression' : 'literal';
-			}
-			$assignments[] = array( 'target' => $target, 'kind' => $kind, 'source' => $source, 'value' => $value );
+			$parser         = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
+			$value          = $parser->upsert_value( $table );
+			$this->position = $parser->position();
+			$assignments[]  = array(
+				'target' => $target,
+				'value'  => $value,
+			);
 			if ( WP_Markdown_Native_SQL_Token::COMMA !== $this->current()->type() ) {
 				break;
 			}

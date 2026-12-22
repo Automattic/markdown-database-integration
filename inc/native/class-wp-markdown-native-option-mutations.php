@@ -160,7 +160,7 @@ final class WP_Markdown_Native_Option_Mutation_Parser {
 					++$this->position;
 				} else {
 					$value = 'option_name' === $target ? null : $this->conditional_value( $table );
-					if ( null === $value || array( $target ) !== $value->columns() ) {
+					if ( null === $value ) {
 						return $this->failure( 'unsupported_option_upsert', 'mdi-native requires deterministic option upsert assignments.' );
 					}
 					$assignments[ $target ] = $value;
@@ -185,7 +185,7 @@ final class WP_Markdown_Native_Option_Mutation_Parser {
 		}
 	}
 
-	/** Parse a conditional assignment, or report that the value is anything else. */
+	/** Parse an IF or CASE over the existing row, or report that the value is anything else. */
 	private function conditional_value( string $table ): ?WP_Markdown_Native_Query_Scalar_Expression {
 		$parser = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
 		try {
@@ -193,8 +193,16 @@ final class WP_Markdown_Native_Option_Mutation_Parser {
 		} catch ( WP_Markdown_Native_SQL_Parse_Error ) {
 			return null;
 		}
+		$schema = WP_Markdown_Native_Runtime_Factory::options_schema();
+		if ( ! $value instanceof WP_Markdown_Native_Query_Scalar_Expression
+			|| array() === $value->branches()
+			|| array() !== array_diff( $value->columns(), $schema->column_names() )
+			|| array() !== array_filter( $value->predicates(), static fn( WP_Markdown_Native_Query_Predicate $predicate ): bool => ! $schema->supports_predicate( $predicate ) )
+		) {
+			return null;
+		}
 		$this->position = $parser->position();
-		return $value instanceof WP_Markdown_Native_Query_Scalar_Expression && 'IF' === $value->kind() && array() !== $value->branches() ? $value : null;
+		return $value;
 	}
 
 	private function parse_update( WP_Markdown_Query_Request $request ): WP_Markdown_Native_Option_Mutation|WP_Markdown_Query_Result {
@@ -356,6 +364,7 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 	private string $state_root;
 	private WP_Markdown_Native_Table_Schema $schema;
 	private WP_Markdown_Native_Option_Provider $provider;
+	private WP_Markdown_Native_Query_Runtime $evaluator;
 
 	public function __construct(
 		string $state_root,
@@ -367,8 +376,9 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 			throw new InvalidArgumentException( 'The canonical state root must be an existing directory.' );
 		}
 		$this->state_root = rtrim( $root, DIRECTORY_SEPARATOR );
-		$this->schema = WP_Markdown_Native_Runtime_Factory::options_schema();
-		$this->provider = new WP_Markdown_Native_Option_Provider( $this->state_root, $this->schema );
+		$this->schema     = WP_Markdown_Native_Runtime_Factory::options_schema();
+		$this->provider   = new WP_Markdown_Native_Option_Provider( $this->state_root, $this->schema );
+		$this->evaluator  = new WP_Markdown_Native_Query_Runtime( new WP_Markdown_Native_Table_Registry() );
 	}
 
 	public function execute( WP_Markdown_Query_Request $request ): WP_Markdown_Query_Result {
@@ -511,7 +521,7 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 					'option_value' => $values['option_value'],
 					'autoload'     => $values['autoload'],
 					) );
-			if ( ! $this->schema->validate_row( $row ) ) {
+			if ( in_array( null, $row, true ) || ! $this->schema->validate_row( $row ) ) {
 				return $this->failure( 'invalid_option_row', 'The option mutation is outside the canonical WordPress schema.' );
 			}
 			if ( null !== $existing && $existing['row'] === $row ) {
@@ -543,9 +553,10 @@ final class WP_Markdown_Native_Option_Mutation_Runtime {
 	private function upserted_row( array $row, WP_Markdown_Native_Option_Mutation $mutation ): array {
 		$inserted = array( WP_Markdown_Native_Select_AST_Parser::INSERTED_SOURCE => $mutation->values() );
 		foreach ( $mutation->upsert_values() as $column => $value ) {
-			$row[ $column ] = $value instanceof WP_Markdown_Native_Query_Scalar_Expression
-				? WP_Markdown_Native_Scalar_Evaluator::evaluate( $value, $row + $inserted, $this->schema )
+			$value          = $value instanceof WP_Markdown_Native_Query_Scalar_Expression
+				? $this->evaluator->evaluate_scalar( $value, $row + $inserted, $this->schema )
 				: $value;
+			$row[ $column ] = null === $value ? null : (string) $value;
 		}
 		return $row;
 	}

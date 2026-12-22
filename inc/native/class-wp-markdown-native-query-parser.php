@@ -393,6 +393,13 @@ final class WP_Markdown_Native_Query_Parser {
 		);
 	}
 
+	/** Lower one restriction over a single table's own row. */
+	public function lower_row_predicate( WP_Markdown_Native_SQL_Predicate|WP_Markdown_Native_SQL_Scalar_Predicate $predicate, string $table ): WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate {
+		return $predicate instanceof WP_Markdown_Native_SQL_Scalar_Predicate
+			? $this->lower_scalar_predicate( $predicate, null, $table )
+			: $this->lower_predicate( $predicate );
+	}
+
 	private function lower_scalar_predicate( WP_Markdown_Native_SQL_Scalar_Predicate $predicate, ?string $base_source, ?string $flat_source = null, array $bindings = array() ): WP_Markdown_Native_Query_Scalar_Predicate {
 		return new WP_Markdown_Native_Query_Scalar_Predicate( $this->lower_scalar_expression( $predicate->left(), $base_source, $flat_source, $bindings ), $predicate->operator(), $this->lower_scalar_expression( $predicate->right(), $base_source, $flat_source, $bindings ) );
 	}
@@ -952,7 +959,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 
 	private function matches_scalar_expression(): bool {
 		return WP_Markdown_Native_SQL_Token::LEFT_PAREN === $this->current()->type()
-			|| in_array( strtoupper( (string) $this->current()->value() ), array( 'CONCAT', 'COALESCE', 'SUBSTRING', 'SUBSTRING_INDEX', 'CAST', 'YEAR', 'MONTH', 'DATE_FORMAT', 'DATE', 'TIME', 'NOW', 'UTC_TIMESTAMP', 'CURDATE', 'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'DATEDIFF', 'TIMESTAMPDIFF', 'DATE_ADD', 'DATE_SUB', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'WEEK', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'GREATEST', 'LEAST', 'IF', 'IFNULL', 'NULLIF', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'REPLACE', 'LEFT', 'RIGHT', 'LOCATE', 'INSTR', 'MD5', 'SHA1', 'JSON_VALID', 'ABS', 'ROUND', 'FLOOR', 'CEIL', 'MOD', 'POW', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN', 'ATAN2', 'RAND' ), true )
+			|| in_array( strtoupper( (string) $this->current()->value() ), array( 'CONCAT', 'COALESCE', 'SUBSTRING', 'SUBSTR', 'SUBSTRING_INDEX', 'CAST', 'YEAR', 'MONTH', 'DATE_FORMAT', 'DATE', 'TIME', 'NOW', 'UTC_TIMESTAMP', 'CURDATE', 'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'DATEDIFF', 'TIMESTAMPDIFF', 'DATE_ADD', 'DATE_SUB', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'WEEK', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'GREATEST', 'LEAST', 'IF', 'IFNULL', 'NULLIF', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'REPLACE', 'LEFT', 'RIGHT', 'LOCATE', 'INSTR', 'MD5', 'SHA1', 'JSON_VALID', 'ABS', 'ROUND', 'FLOOR', 'CEIL', 'MOD', 'POW', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN', 'ATAN2', 'RAND' ), true )
 			&& WP_Markdown_Native_SQL_Token::LEFT_PAREN === ( $this->tokens[ $this->current + 1 ] ?? null )?->type()
 			|| ( WP_Markdown_Native_SQL_Token::KEYWORD === $this->current()->type() && 0 === strcasecmp( 'CASE', (string) $this->current()->value() ) );
 	}
@@ -977,7 +984,11 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		if ( 'CAST' === $function ) {
 			$argument = $this->scalar_value();
 			$this->expect_keyword( 'AS' );
-			$type = strtoupper( $this->unqualified_identifier()->name() );
+			$target = $this->current();
+			$type   = strtoupper( $this->unqualified_identifier()->name() );
+			if ( ! in_array( $type, array( 'UNSIGNED', 'SIGNED', 'CHAR', 'DECIMAL' ), true ) ) {
+				$this->unsupported( $target );
+			}
 			$decimal = array();
 			if ( 'DECIMAL' === $type && $this->match_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN ) ) {
 				$precision = $this->literal();
@@ -993,7 +1004,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 				);
 			}
 			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-			return new WP_Markdown_Native_SQL_Scalar_Expression( 'UNSIGNED' === $type ? 'CAST_UNSIGNED' : 'CAST_DECIMAL', null, null, array_merge( array( $argument ), $decimal ) );
+			return new WP_Markdown_Native_SQL_Scalar_Expression( 'CAST_' . $type, null, null, array_merge( array( $argument ), $decimal ) );
 		}
 		if ( in_array( $function, array( 'DATE_ADD', 'DATE_SUB' ), true ) ) {
 			$arguments = array( $this->scalar_value() );
@@ -1023,7 +1034,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		}
 		$valid = match ( $function ) {
 			'CONCAT', 'COALESCE' => 2 <= count( $arguments ),
-			'SUBSTRING', 'SUBSTRING_INDEX' => 3 === count( $arguments ),
+			'SUBSTRING', 'SUBSTR', 'SUBSTRING_INDEX' => 3 === count( $arguments ),
 			'YEAR', 'MONTH', 'DATE', 'TIME', 'FROM_UNIXTIME', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'MD5', 'SHA1', 'JSON_VALID', 'ABS', 'FLOOR', 'CEIL', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN' => 1 === count( $arguments ),
 			'UNIX_TIMESTAMP', 'RAND' => 0 === count( $arguments ) || 1 === count( $arguments ),
 			'WEEK' => 2 === count( $arguments ) && 1 === (int) $arguments[1]->literal(),
@@ -1035,6 +1046,9 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			default => false,
 		};
 		if ( ! $valid ) { $this->unsupported( $this->current() ); }
+		if ( 'SUBSTR' === $function ) {
+			$function = 'SUBSTRING';
+		}
 		if ( 'INSTR' === $function ) {
 			// INSTR(string, substring) is LOCATE(substring, string).
 			return new WP_Markdown_Native_SQL_Scalar_Expression( 'LOCATE', null, null, array_reverse( $arguments ) );
@@ -1082,10 +1096,8 @@ final class WP_Markdown_Native_Select_AST_Parser {
 	public function written_value( string $table, bool $constant_only = false, ?WP_Markdown_Native_SQL_Scalar_Expression $expression = null ): int|string|null|WP_Markdown_Native_Query_Scalar_Expression {
 		$offset       = $this->current()->sql_offset();
 		$expression ??= $this->scalar_value();
-		foreach ( $constant_only ? array() : $expression->columns() as $column ) {
-			if ( ! in_array( $column->qualifier(), array( null, self::INSERTED_SOURCE ), true ) && 0 !== strcasecmp( $table, $column->qualifier() ) ) {
-				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_mutation_column', $column->sql_offset(), 'A written expression must reference its target table.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Parser diagnostics are structured data, not HTML output.
-			}
+		if ( ! $constant_only ) {
+			$this->require_target_columns( $expression->columns(), array( null, self::INSERTED_SOURCE, $table ) );
 		}
 		$lowered = ( new WP_Markdown_Native_Query_Parser() )->lower_scalar_expression( $expression, null, $table );
 		if ( WP_Markdown_Native_Scalar_Evaluator::is_constant( $lowered ) ) {
@@ -1099,6 +1111,34 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_mutation_expression', $offset, 'mdi-native inserts literals and constant NULLIF or CASE expressions only.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Parser diagnostics are structured data, not HTML output.
 		}
 		return $lowered;
+	}
+
+	/**
+	 * Parse one WHERE comparison whose left side is a scalar expression, with the
+	 * grammar SELECT uses, or report that the next term is anything else.
+	 */
+	public function row_predicate( string $table ): WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate|null {
+		if ( WP_Markdown_Native_SQL_Token::LEFT_PAREN === $this->current()->type() || ! $this->matches_scalar_expression() ) {
+			return null;
+		}
+		$predicate = $this->predicate();
+		if ( $predicate instanceof WP_Markdown_Native_SQL_Subquery_Predicate ) {
+			$this->unsupported( $this->current() );
+		}
+		$this->require_target_columns( $predicate->columns(), array( null, $table ) );
+		return ( new WP_Markdown_Native_Query_Parser() )->lower_row_predicate( $predicate, $table );
+	}
+
+	/**
+	 * @param array<int,WP_Markdown_Native_SQL_Identifier> $columns
+	 * @param array<int,string|null>                       $qualifiers
+	 */
+	private function require_target_columns( array $columns, array $qualifiers ): void {
+		foreach ( $columns as $column ) {
+			if ( ! in_array( $column->qualifier(), $qualifiers, true ) ) {
+				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_mutation_column', $column->sql_offset(), 'A written expression must reference its target table.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Parser diagnostics are structured data, not HTML output.
+			}
+		}
 	}
 
 	/** Parse VALUES(column) or an existing-row column. */
@@ -1579,7 +1619,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		if ( $this->matches_function( 'LOWER' ) ) {
 			return $this->lower_equality_predicate();
 		}
-		if ( $this->matches_function( 'CAST' ) ) {
+		if ( $this->matches_function( 'CAST' ) && WP_Markdown_Native_SQL_Token::LEFT_PAREN !== ( $this->tokens[ $this->current + 3 ] ?? null )?->type() ) {
 			return $this->cast_predicate( 'SIGNED' );
 		}
 		if ( $this->matches_scalar_expression()

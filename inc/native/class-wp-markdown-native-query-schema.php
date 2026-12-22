@@ -231,7 +231,7 @@ final class WP_Markdown_Native_Table_Schema {
 		if ( 'FALSE' === $predicate->operator() ) {
 			return $this->has_column( $predicate->column() );
 		}
-		if ( 'SIGNED' === $predicate->cast() ) {
+		if ( null !== $predicate->cast() ) {
 			return $this->has_column( $predicate->column() )
 				&& in_array( $predicate->operator(), array( '=', '<>', '<', '<=', '>', '>=' ), true )
 				&& 1 === count( $predicate->values() )
@@ -698,7 +698,7 @@ final class WP_Markdown_Native_Table_Schema {
 	}
 
 	/** Convert a scalar the way MySQL's signed integer cast begins its comparison. */
-	private static function signed_integer( mixed $value ): ?int {
+	public static function signed_integer( mixed $value ): ?int {
 		if ( null === $value ) {
 			return null;
 		}

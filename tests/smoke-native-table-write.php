@@ -148,6 +148,27 @@ $unmatched = $runtime->execute(
 	new WP_Markdown_Query_Request( "UPDATE wp_agents SET label = 'none' WHERE instance_key = 'absent'", 'wp_' )
 );
 
+// Scalar comparisons restrict writes as they do reads; rejected ones change nothing.
+$scalar_before = table_rows( $root );
+$scalar_writes = array_map(
+	static function ( string $sql ) use ( $runtime ): mixed {
+		$result = $runtime->execute( new WP_Markdown_Query_Request( $sql, 'wp_' ) );
+		return $result->diagnostic()['reason'] ?? $result->return_value();
+	},
+	array(
+		'DELETE FROM wp_agents WHERE SOUNDEX(instance_key) > 0',
+		'DELETE FROM wp_agents WHERE LENGTH(absent) > 0',
+		"UPDATE wp_agents SET label = 'x' WHERE instance_key = 'keep' AND LENGTH(instance_key) > 4",
+		'START TRANSACTION',
+		"UPDATE wp_agents SET label = 'scalar' WHERE instance_key = 'keep' AND LENGTH(instance_key) > 3",
+		"UPDATE wp_agents SET label = 'scalar' WHERE instance_key = 'keep' AND LENGTH(instance_key) > 3",
+		'DELETE FROM wp_agents WHERE LENGTH(instance_key) > 4',
+	)
+);
+$scalar_deleted = column_values( $root, 'instance_key' );
+$runtime->execute( new WP_Markdown_Query_Request( 'ROLLBACK', 'wp_' ) );
+$scalar_after = table_rows( $root );
+
 // A reused index must carry NULL/empty summaries across non-key updates.
 $creates_null = $runtime->execute(
 	new WP_Markdown_Query_Request( 'UPDATE wp_agents SET instance_key = NULL WHERE id = 1', 'wp_' )
@@ -364,6 +385,9 @@ $checks = array(
 	'a disjunctive NULL restriction updates every matching row' => 2 === $backfill->return_value()
 		&& array( 'default', 'default', 'keep' ) === $after_backfill,
 	'an unmatched restriction reports zero affected rows' => 0 === $unmatched->return_value(),
+	'scalar comparisons restrict writes and count only changed rows' => array( 'unsupported_predicate', 'unsupported_mutation_column', 0, 0, 1, 0, 2 ) === $scalar_writes
+		&& array( 'keep' ) === $scalar_deleted
+		&& $scalar_before === $scalar_after,
 	'a non-key UPDATE refreshes NULL index summaries' => 1 === $creates_null->return_value()
 		&& 1 === $matches_new_null->return_value(),
 	'DELETE removes only the restricted rows' => 1 === $deleted->return_value()

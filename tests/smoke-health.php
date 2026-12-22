@@ -62,6 +62,7 @@ unlink( $root . '/store/_tables/users.json' );
 rmdir( $root . '/store/_tables' );
 rmdir( $root . '/store' );
 
+mdi_health_assert( str_contains( (string) file_get_contents( dirname( __DIR__ ) . '/db.php' ), 'SQLITE_DB_DROPIN_VERSION' ), 'WordPress Studio keeps the packaged drop-in' );
 $install = WP_Markdown_Health::repair_dropin( array( 'source' => $source, 'destination' => $destination ) );
 mdi_health_assert( $install['success'] && $install['changed'] && file_exists( $destination ), 'missing drop-in installs' );
 $repeat = WP_Markdown_Health::repair_dropin( array( 'source' => $source, 'destination' => $destination ) );

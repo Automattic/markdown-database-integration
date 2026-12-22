@@ -62,8 +62,8 @@ wp markdown-db doctor --repair
 
 An existing unrelated `wp-content/db.php` is not overwritten without
 `--repair --force`; that operation preserves a deterministic
-`db.php.markdown-db-backup`. The bundled `@studio-keep` marker protects the MDI
-drop-in from Studio refreshes. Restart PHP/WordPress after repair: the drop-in
+`db.php.markdown-db-backup`. WordPress Studio keeps the MDI drop-in when it
+starts a site because the file mentions `SQLITE_DB_DROPIN_VERSION`. Restart PHP/WordPress after repair: the drop-in
 loads before plugins, including when WP-CLI skips this plugin.
 
 After a plugin upgrade, the plugin replaces an installed MDI drop-in that

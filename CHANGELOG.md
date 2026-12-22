@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.16.0] - 2026-12-22
+
+### Added
+- run plugin locks, unique inserts, SHOW INDEX filters and INSTR
+
 ## [0.15.7] - 2026-12-03
 
 ### Fixed

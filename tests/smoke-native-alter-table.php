@@ -129,7 +129,18 @@ $runtime->execute( new WP_Markdown_Query_Request( 'ALTER TABLE wp_agents ADD COL
 $runtime->execute( new WP_Markdown_Query_Request( 'ROLLBACK' ) );
 $committed_before_ddl = $runtime->execute( new WP_Markdown_Query_Request( 'SELECT label FROM wp_agents WHERE id = 1' ) );
 
+$runtime->execute( new WP_Markdown_Query_Request( 'CREATE TABLE wp_defaults (id bigint unsigned NOT NULL AUTO_INCREMENT, body longtext NOT NULL, state varchar(20) NULL, PRIMARY KEY (id))' ) );
+$set_default = $runtime->execute( new WP_Markdown_Query_Request( "ALTER TABLE wp_defaults ALTER COLUMN body SET DEFAULT (''), ALTER state SET DEFAULT 'it''s'" ) );
+$runtime->execute( new WP_Markdown_Query_Request( 'INSERT INTO wp_defaults (id) VALUES (1)' ) );
+$drop_default = $runtime->execute( new WP_Markdown_Query_Request( 'ALTER TABLE wp_defaults ALTER state DROP DEFAULT' ) );
+$runtime->execute( new WP_Markdown_Query_Request( 'INSERT INTO wp_defaults (id) VALUES (2)' ) );
+$default_rows = $runtime->execute( new WP_Markdown_Query_Request( 'SELECT body, state FROM wp_defaults ORDER BY id' ) );
+$bad_default = $runtime->execute( new WP_Markdown_Query_Request( 'ALTER TABLE wp_defaults ALTER state SET DEFAULT (UUID())' ) );
+
 $checks = array(
+	'SET DEFAULT and DROP DEFAULT govern later inserts' => $set_default->succeeded() && $drop_default->succeeded()
+		&& array( array( 'body' => '', 'state' => "it's" ), array( 'body' => '', 'state' => null ) ) === $default_rows->corpus_result()['rows'],
+	'a computed SET DEFAULT fails closed' => 'unsupported_schema' === ( $bad_default->diagnostic()['reason'] ?? null ),
 	'multi-action ALTER adds columns and indexes in one statement' => $combined->succeeded() && array( 'owner_id' => null, 'tags' => 'one,two' ) === $combined_row->corpus_result()['rows'][0] && 1 === $combined_index->return_value(),
 	'a failed later ALTER action restores schema rows and registry' => ! $failed_combined->succeeded() && $before_failed_schema === $after_failed_schema && $before_failed_rows === $after_failed_rows && ! in_array( 'transient_field', array_column( $after_failed_columns->corpus_result()['rows'], 'Field' ), true ),
 	'failed atomic ALTER still preserves the outer implicit commit' => 'committed-before-ddl' === $committed_before_ddl->corpus_result()['rows'][0]['label'],

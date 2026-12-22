@@ -93,7 +93,7 @@ final class WP_Markdown_Native_Query_Subquery {
 
 /** Backend-neutral row-local expression used by query plans. */
 final class WP_Markdown_Native_Query_Scalar_Expression {
-	/** @param array<int,self> $arguments @param array<int,array{predicates:array<int,WP_Markdown_Native_Query_Predicate>,value:self}> $branches */
+	/** @param array<int,self> $arguments @param array<int,array{predicates:array<int,WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate>,value:self}> $branches */
 	public function __construct(
 		private readonly string $kind,
 		private readonly ?string $column = null,
@@ -125,7 +125,7 @@ final class WP_Markdown_Native_Query_Scalar_Expression {
 		return $this->arguments;
 	}
 
-	/** @return array<int,array{predicates:array<int,WP_Markdown_Native_Query_Predicate>,value:self}> */
+	/** @return array<int,array{predicates:array<int,WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate>,value:self}> */
 	public function branches(): array {
 		return $this->branches;
 	}
@@ -152,14 +152,17 @@ final class WP_Markdown_Native_Query_Scalar_Expression {
 		return array_values( array_unique( $columns ) );
 	}
 
-	/** @return array<int,WP_Markdown_Native_Query_Predicate> */
+	/** Every schema-bound predicate this expression evaluates. @return array<int,WP_Markdown_Native_Query_Predicate> */
 	public function predicates(): array {
 		$predicates = array();
 		foreach ( $this->arguments as $argument ) {
 			$predicates = array_merge( $predicates, $argument->predicates() );
 		}
 		foreach ( $this->branches as $branch ) {
-			$predicates = array_merge( $predicates, $branch['predicates'], $branch['value']->predicates() );
+			foreach ( $branch['predicates'] as $predicate ) {
+				$predicates = array_merge( $predicates, $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate ? $predicate->predicates() : array( $predicate ) );
+			}
+			$predicates = array_merge( $predicates, $branch['value']->predicates() );
 		}
 		return null === $this->else ? $predicates : array_merge( $predicates, $this->else->predicates() );
 	}
@@ -176,6 +179,8 @@ final class WP_Markdown_Native_Query_Scalar_Predicate {
 	public function right(): WP_Markdown_Native_Query_Scalar_Expression { return $this->right; }
 	/** @return array<int,string> */
 	public function columns(): array { return array_values( array_unique( array_merge( $this->left->columns(), $this->right->columns() ) ) ); }
+	/** @return array<int,WP_Markdown_Native_Query_Predicate> */
+	public function predicates(): array { return array_merge( $this->left->predicates(), $this->right->predicates() ); }
 }
 
 final class WP_Markdown_Native_Query_Boolean_Predicate {
@@ -357,7 +362,7 @@ final class WP_Markdown_Native_Query_Plan {
 		return $this->order_source;
 	}
 
-	/** @return array<int,array{column:string,descending:bool,source:?string}> */
+	/** @return array<int,array{column:string,descending:bool,source:?string,expression?:?WP_Markdown_Native_Query_Scalar_Expression,case?:mixed,field?:mixed,like?:mixed,numeric?:mixed}> */
 	public function order_by(): array {
 		if ( array() !== $this->order_by ) {
 			return $this->order_by;

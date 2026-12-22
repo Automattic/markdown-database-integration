@@ -62,7 +62,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 				// writes a fresh site's options in a single INSERT.
 				$rows = array();
 				do {
-					$rows[] = $this->literal_list();
+					$rows[] = $this->literal_list( $table );
 					if ( WP_Markdown_Native_SQL_Token::COMMA !== $this->current()->type() ) {
 						break;
 					}
@@ -95,7 +95,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 				array(
 					'code'       => 'markdown_db_native_unsupported_query',
 					'reason'     => $error->reason(),
-					'message'    => 'mdi-native supports one typed generic INSERT row.',
+					'message'    => 'unsupported_mutation_expression' === $error->reason() ? $error->getMessage() : 'mdi-native supports one typed generic INSERT row.',
 					'sql_offset' => $error->sql_offset(),
 				)
 			);
@@ -156,7 +156,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 				array(
 					'code'       => 'markdown_db_native_unsupported_query',
 					'reason'     => $error->reason(),
-					'message'    => 'mdi-native supports one bounded generic UPDATE or DELETE.',
+					'message'    => 'unsupported_mutation_expression' === $error->reason() ? $error->getMessage() : 'mdi-native supports one bounded generic UPDATE or DELETE.',
 					'sql_offset' => $error->sql_offset(),
 				)
 			);
@@ -231,17 +231,8 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 				throw new WP_Markdown_Native_SQL_Parse_Error( 'duplicate_mutation_column', $this->current()->sql_offset(), 'Repeated UPDATE targets are not supported.' );
 			}
 			$this->type( WP_Markdown_Native_SQL_Token::EQUALS );
-			$parser = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
-			$expression = $parser->scalar_value();
-			$this->position = $parser->position();
-			foreach ( $expression->columns() as $source ) {
-				if ( null !== $source->qualifier() && 0 !== strcasecmp( $table, $source->qualifier() ) ) {
-					throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_mutation_column', $source->sql_offset(), 'An UPDATE expression must reference its target table.' );
-				}
-			}
-			$values[ $column ] = 'literal' === $expression->kind()
-				? ( null === $expression->literal() ? null : (string) $expression->literal() )
-				: ( new WP_Markdown_Native_Query_Parser() )->lower_scalar_expression( $expression, null, $table );
+			$value             = $this->written_value( $table );
+			$values[ $column ] = is_int( $value ) ? (string) $value : $value;
 			if ( WP_Markdown_Native_SQL_Token::COMMA !== $this->current()->type() ) {
 				break;
 			}
@@ -529,31 +520,37 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		return $predicates;
 	}
 
-	/** @return array<int,int|string|null> */
-	private function literal_list(): array {
+	/**
+	 * Parse a parenthesized list of literals, or of written values when a target table is named.
+	 *
+	 * @return array<int,int|string|null>
+	 */
+	private function literal_list( ?string $written_table = null ): array {
 		$this->type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
 		$values = array();
 		do {
-			$token = $this->current();
-			if ( WP_Markdown_Native_SQL_Token::STRING === $token->type() ) {
-				$values[] = (string) $token->value();
-				++$this->position;
-			} elseif ( WP_Markdown_Native_SQL_Token::INTEGER === $token->type() || WP_Markdown_Native_SQL_Token::DECIMAL === $token->type() ) {
-				$values[] = (string) $token->value();
-				++$this->position;
-			} elseif ( 0 === strcasecmp( 'NULL', (string) $token->value() ) ) {
-				$values[] = null;
-				++$this->position;
-			} else {
-				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_literal', $token->sql_offset(), 'Unsupported INSERT literal.' );
-			}
+			// A literal standing alone keeps its exact lexeme, which may exceed PHP's integers.
+			$alone    = in_array( ( $this->tokens[ $this->position + 1 ] ?? null )?->type(), array( WP_Markdown_Native_SQL_Token::COMMA, WP_Markdown_Native_SQL_Token::RIGHT_PAREN ), true );
+			$values[] = null === $written_table || $alone ? $this->literal() : $this->written_value( $written_table, true );
 			if ( WP_Markdown_Native_SQL_Token::COMMA !== $this->current()->type() ) {
 				break;
 			}
 			++$this->position;
 		} while ( true );
 		$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-		return $values;
+		return array_map( static fn( int|string|null $value ): ?string => null === $value ? null : (string) $value, $values );
+	}
+
+	/**
+	 * Parse one stored value with the expression grammar SELECT uses.
+	 *
+	 * @return ($constant_only is true ? int|string|null : int|string|null|WP_Markdown_Native_Query_Scalar_Expression)
+	 */
+	private function written_value( string $table, bool $constant_only = false ): int|string|null|WP_Markdown_Native_Query_Scalar_Expression {
+		$parser         = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
+		$value          = $parser->written_value( $table, $constant_only );
+		$this->position = $parser->position();
+		return $value;
 	}
 
 	private function identifier(): string {

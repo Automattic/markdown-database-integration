@@ -194,14 +194,21 @@ final class WP_Markdown_Native_Schema_Mutation_Runtime {
 			return $this->execute_alter( $request, 'ALTER TABLE `' . $table . '` MODIFY `' . $change[1] . '` ' . $change[3] );
 		}
 
-		if ( 1 === preg_match( '/^(MODIFY|ADD|DROP)\s+(?:COLUMN\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s*(.*)$/is', $action, $parts ) ) {
+		if ( 1 === preg_match( '/^ALTER\s+(?:COLUMN\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s+(?:SET\s+DEFAULT\b\s*(.+)|DROP\s+DEFAULT)$/is', $action, $parts ) ) {
+			$operation         = 'DEFAULT';
+			$column            = $parts[1];
+			$column_definition = isset( $parts[2] ) ? $this->default_clause( $parts[2] ) : '';
+			if ( $column_definition instanceof WP_Markdown_Query_Result ) {
+				return $column_definition;
+			}
+		} elseif ( 1 === preg_match( '/^(MODIFY|ADD|DROP)\s+(?:COLUMN\s+)?`?([A-Za-z_][A-Za-z0-9_]*)`?\s*(.*)$/is', $action, $parts ) ) {
 			$operation = strtoupper( $parts[1] );
 			$column = $parts[2];
 			$column_definition = trim( $parts[3] );
 		} else {
-			return $this->failure( 'unsupported_schema', 'mdi-native supports bounded ADD, MODIFY, and DROP column alterations.' );
+			return $this->failure( 'unsupported_schema', 'mdi-native supports bounded ADD, MODIFY, DROP, and ALTER ... DEFAULT column alterations.' );
 		}
-		if ( 'DROP' !== $operation && '' === $column_definition ) {
+		if ( in_array( $operation, array( 'ADD', 'MODIFY' ), true ) && '' === $column_definition ) {
 			return $this->failure( 'unsupported_schema', 'mdi-native requires a column definition for ADD and MODIFY.' );
 		}
 
@@ -251,6 +258,10 @@ final class WP_Markdown_Native_Schema_Mutation_Runtime {
 				$schema = WP_Markdown_Native_Schema_Catalog::indexed_snapshot_schema( $definition );
 			} catch ( InvalidArgumentException ) {
 				return $this->failure( 'unsupported_schema', 'The altered table definition could not be compiled.' );
+			}
+
+			if ( 'DEFAULT' === $operation && ! $this->accepts_default( $definition, $schema, $column, $column_definition ) ) {
+				return $this->failure( 'invalid_default', 'mdi-native cannot store the requested default for this column.' );
 			}
 
 			$reconciled = $this->reconcile_rows( $suffix, $operation, $column, $schema, $definition );
@@ -727,6 +738,12 @@ final class WP_Markdown_Native_Schema_Mutation_Runtime {
 			return $this->failure( 'unknown_column', 'mdi-native cannot alter a column the table does not define.' );
 		} elseif ( 'MODIFY' === $operation ) {
 			$entries[ $index ] = $replacement;
+		} elseif ( 'DEFAULT' === $operation ) {
+			$entry = $this->replace_default( $entries[ $index ], $column_definition );
+			if ( null === $entry ) {
+				return $this->failure( 'unsupported_schema', 'The persisted column definition could not be parsed.' );
+			}
+			$entries[ $index ] = $entry;
 		} else {
 			foreach ( $entries as $position => $entry ) {
 				if ( $position !== $index && null === $this->entry_column( $entry ) && $this->references_column( $entry, $column ) ) {
@@ -739,9 +756,73 @@ final class WP_Markdown_Native_Schema_Mutation_Runtime {
 		return substr( $persisted, 0, $open ) . "\n\t" . implode( ",\n\t", $entries ) . "\n" . substr( $persisted, $close );
 	}
 
+	/** Persist a SET DEFAULT literal in the one form the schema catalog compiles. */
+	private function default_clause( string $sql ): string|WP_Markdown_Query_Result {
+		$unsupported = $this->failure( 'unsupported_schema', 'mdi-native supports SET DEFAULT with one literal value.' );
+		try {
+			$tokens = ( new WP_Markdown_Native_SQL_Tokenizer() )->tokenize( $sql );
+			$parser = new WP_Markdown_Native_Select_AST_Parser( $tokens );
+			$value  = $parser->scalar_value();
+			if ( 'literal' === $value->kind() && WP_Markdown_Native_SQL_Token::END === $tokens[ $parser->position() ]->type() ) {
+				return 'DEFAULT ' . ( null === $value->literal() ? 'NULL' : "'" . str_replace( "'", "''", (string) $value->literal() ) . "'" );
+			}
+		} catch ( WP_Markdown_Native_SQL_Parse_Error ) {
+			return $unsupported;
+		}
+		return $unsupported;
+	}
+
+	/** Replace, add, or remove the DEFAULT clause of one persisted column entry. */
+	private function replace_default( string $entry, string $clause ): ?string {
+		try {
+			$tokens = ( new WP_Markdown_Native_SQL_Tokenizer() )->tokenize( $entry );
+		} catch ( WP_Markdown_Native_SQL_Parse_Error ) {
+			return null;
+		}
+		foreach ( $tokens as $start => $token ) {
+			if ( 0 === $start || WP_Markdown_Native_SQL_Token::WORD !== $token->type() || 0 !== strcasecmp( 'DEFAULT', (string) $token->value() ) ) {
+				continue;
+			}
+			// The value is one token, optionally signed, or carries a parenthesized group.
+			$end  = $start + 1;
+			$end += in_array( $tokens[ $end ]->type(), array( WP_Markdown_Native_SQL_Token::MINUS, WP_Markdown_Native_SQL_Token::PLUS ), true ) ? 2 : ( WP_Markdown_Native_SQL_Token::LEFT_PAREN === $tokens[ $end ]->type() ? 0 : 1 );
+			$tail = substr( $entry, ( $tokens[ $end ] ?? end( $tokens ) )->sql_offset() );
+			if ( str_starts_with( $tail, '(' ) ) {
+				$close = $this->matching_paren( $tail, 0 );
+				if ( null === $close ) {
+					return null;
+				}
+				$tail = substr( $tail, $close + 1 );
+			}
+			return rtrim( rtrim( substr( $entry, 0, $token->sql_offset() ) ) . ' ' . trim( $clause . ' ' . trim( $tail ) ) );
+		}
+		return rtrim( $entry . ' ' . $clause );
+	}
+
+	/** Whether the compiled column kept the requested default, and may hold it. */
+	private function accepts_default( array $definition, ?WP_Markdown_Native_Table_Schema $schema, string $column, string $clause ): bool {
+		foreach ( $definition['columns'] as $name => $compiled ) {
+			if ( 0 !== strcasecmp( $name, $column ) ) {
+				continue;
+			}
+			if ( '' === $clause ) {
+				return null === $compiled['default'];
+			}
+			if ( $compiled['auto_increment'] ) {
+				return false;
+			}
+			if ( 'DEFAULT NULL' === $clause ) {
+				return $compiled['nullable'] && null === $compiled['default'];
+			}
+			return "DEFAULT '" . str_replace( "'", "''", (string) $compiled['default'] ) . "'" === $clause
+				&& ( null === $schema || true === $schema->validate_projection( array( $name => $compiled['default'] ), array( $name ) ) );
+		}
+		return false;
+	}
+
 	/** Reconcile persisted snapshot rows with an added or dropped column. */
 	private function reconcile_rows( string $suffix, string $operation, string $column, ?WP_Markdown_Native_Table_Schema $schema, array $definition ): true|WP_Markdown_Query_Result {
-		if ( 'MODIFY' === $operation || null === $schema ) {
+		if ( in_array( $operation, array( 'MODIFY', 'DEFAULT' ), true ) || null === $schema ) {
 			return true;
 		}
 		$path = $this->state_root . '/_tables/' . $suffix . '.json';

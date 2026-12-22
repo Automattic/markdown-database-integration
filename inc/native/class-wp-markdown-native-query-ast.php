@@ -86,24 +86,12 @@ final class WP_Markdown_Native_SQL_Scalar_Expression {
 		}
 		foreach ( $this->branches as $branch ) {
 			foreach ( $branch['predicates'] as $predicate ) {
-				$columns = array_merge( $columns, $this->predicate_columns( $predicate ) );
+				$columns = array_merge( $columns, $predicate->columns() );
 			}
 			$columns = array_merge( $columns, $branch['value']->columns() );
 		}
 		if ( null !== $this->else ) {
 			$columns = array_merge( $columns, $this->else->columns() );
-		}
-		return $columns;
-	}
-
-	/** @return array<int,WP_Markdown_Native_SQL_Identifier> */
-	private function predicate_columns( WP_Markdown_Native_SQL_Predicate $predicate ): array {
-		$columns = array( $predicate->column() );
-		if ( null !== $predicate->comparison() ) {
-			$columns[] = $predicate->comparison();
-		}
-		foreach ( $predicate->any() as $alternative ) {
-			$columns = array_merge( $columns, $this->predicate_columns( $alternative ) );
 		}
 		return $columns;
 	}

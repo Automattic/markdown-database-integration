@@ -5,6 +5,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/**
+ * @phpstan-import-type WriteRestriction from WP_Markdown_Native_Table_Write_Selection
+ */
 final class WP_Markdown_Native_Post_Mutation_Runtime {
 
 	public function __construct(
@@ -89,11 +92,10 @@ final class WP_Markdown_Native_Post_Mutation_Runtime {
 		if ( $bound instanceof WP_Markdown_Query_Result ) {
 			return $bound;
 		}
-		$schema = $bound['schema'];
-		foreach ( $write->predicates() as $predicate ) {
-			if ( ! $schema->has_column( $predicate->column() ) ) {
-				return $this->failure( 'unsupported_mutation_column', 'The WHERE restriction names a column outside the wp_posts schema.' );
-			}
+		$schema      = $bound['schema'];
+		$unsupported = WP_Markdown_Native_Table_Write_Selection::unsupported( $write->predicates(), $schema );
+		if ( null !== $unsupported ) {
+			return $this->failure( $unsupported['reason'], $unsupported['message'] );
 		}
 		foreach ( $write->values() as $column => $value ) {
 			if ( $value instanceof WP_Markdown_Native_Query_Scalar_Expression ) {
@@ -108,7 +110,7 @@ final class WP_Markdown_Native_Post_Mutation_Runtime {
 		if ( $existing instanceof WP_Markdown_Query_Result ) {
 			return $existing;
 		}
-		$selected = WP_Markdown_Native_Table_Write_Selection::selected_offsets( $existing, $write->predicates(), $write, $schema );
+		$selected = WP_Markdown_Native_Table_Write_Selection::selected_offsets( $existing, $write->predicates(), $write, $schema, new WP_Markdown_Native_Query_Runtime( $this->registry ) );
 		if ( null === $selected ) {
 			return $this->failure( 'unsupported_order', 'The write ORDER BY names a wp_posts column mdi-native cannot order.' );
 		}
@@ -201,10 +203,11 @@ final class WP_Markdown_Native_Post_Mutation_Runtime {
 		return $columns;
 	}
 
-	/** @param array<int,WP_Markdown_Native_Table_Predicate> $predicates */
+	/** @param array<int,WriteRestriction> $predicates */
 	private function identity_predicate( array $predicates, WP_Markdown_Native_Table_Schema $schema ): ?WP_Markdown_Native_Query_Predicate {
 		foreach ( $predicates as $predicate ) {
-			if ( $schema->natural_order() !== $predicate->column()
+			if ( ! $predicate instanceof WP_Markdown_Native_Table_Predicate
+				|| $schema->natural_order() !== $predicate->column()
 				|| $predicate->matches_null()
 				|| array() === $predicate->values()
 				|| ! in_array( $predicate->operator(), array( '=', 'IN' ), true )

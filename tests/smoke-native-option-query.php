@@ -277,6 +277,8 @@ $lock_value = static fn( string $name ): ?string => $runtime->execute( new WP_Ma
 $lock_steps = array( $lock_take( 1000, 940 ), $lock_take( 1010, 950 ), $lock_value( 'agents_lock' ), $lock_take( 2000, 1000 ), $lock_value( 'agents_lock' ), $lock_take( 2000, 2000 ) );
 $runtime->execute( new WP_Markdown_Query_Request( $lock_sql( -5, 940, 'negative_lock' ) ) );
 $negative_lock = $runtime->execute( new WP_Markdown_Query_Request( $lock_sql( 1, 940, 'negative_lock' ) ) );
+$lease = static fn( string $value, int $now, string $else = 'ELSE option_value' ): WP_Markdown_Query_Result => $runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('lease', '{$value}', 'no') ON DUPLICATE KEY UPDATE option_value = CASE WHEN CAST(SUBSTR(option_value, 1, 10) AS UNSIGNED) <= {$now} THEN '{$value}' {$else} END" ) );
+$lease_steps = array( $lease( '1000000100|a', 1000000000 )->return_value(), $lease( '1000000200|b', 1000000050 )->return_value(), $lock_value( 'lease' ), $lease( '1000000300|c', 1000000100 )->return_value(), $lease( 'null', 1, '' )->diagnostic()['reason'] ?? null, $lock_value( 'lease' ) );
 $free_lock_race = mdi_native_contend( $runtime, $root, array_map( static fn( int $value ): string => $lock_sql( $value, 2940, 'race_lock' ), range( 3001, 3004 ) ) );
 $stale_lock_race = mdi_native_contend( $runtime, $root, array_map( static fn( int $value ): string => $lock_sql( $value, 3940, 'race_lock' ), range( 4001, 4004 ) ) );
 $unsupported_locks = array_map(
@@ -393,6 +395,7 @@ $checks = array(
 		&& in_array( $insert_ignore_race->wpdb_state()['last_result'][0]->option_value ?? null, array( 'winner-one', 'winner-two' ), true )
 		&& 'no' === ( $insert_ignore_race->wpdb_state()['last_result'][0]->autoload ?? null ),
 	'conditional option upserts insert, refuse a held lock, and replace a stale one' => array( 1, 0, '1000', 2, '2000', 0 ) === $lock_steps,
+	'a CASE lease is taken when free, kept while live, replaced once expired, and never NULL' => array( 1, 0, '1000000100|a', 2, 'invalid_option_row', '1000000300|c' ) === $lease_steps,
 	'unsigned casts wrap negative option values above every bound' => 0 === $negative_lock->return_value(),
 	'exactly one process takes a free lock' => array( '0', '0', '0', '1' ) === $free_lock_race,
 	'exactly one process takes over a stale lock' => array( '0', '0', '0', '2' ) === $stale_lock_race,

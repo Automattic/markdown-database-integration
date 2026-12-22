@@ -874,11 +874,17 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 
 	private function matches_boolean_predicate( array $row, ?WP_Markdown_Native_Query_Boolean_Predicate $predicate, WP_Markdown_Native_Table_Schema $schema, array $subquery_matchers = array(), array $outer_rows = array(), array $outer_schemas = array() ): bool {
 		if ( null === $predicate ) { return true; }
-		return true === $this->boolean_value( $predicate, fn( $term ): bool => match ( true ) {
-			$term instanceof WP_Markdown_Native_Query_Scalar_Predicate => true === $this->scalar_predicate_value( $row, $term, $schema ),
-			$term instanceof WP_Markdown_Native_Query_Subquery => isset( $subquery_matchers[ spl_object_id( $term ) ] ) && $this->matches_subqueries( $row, array( $subquery_matchers[ spl_object_id( $term ) ] ), $schema, $outer_rows, $outer_schemas ),
-			default => $this->matches( $row, array( $term ), $schema ),
-		} );
+		return true === $this->boolean_value( $predicate, fn( $term ): bool => $term instanceof WP_Markdown_Native_Query_Subquery
+			? isset( $subquery_matchers[ spl_object_id( $term ) ] ) && $this->matches_subqueries( $row, array( $subquery_matchers[ spl_object_id( $term ) ] ), $schema, $outer_rows, $outer_schemas )
+			: $this->matches_row_predicate( $row, $term, $schema )
+		);
+	}
+
+	/** Whether one restriction over a single table is true for its row, for reads and writes alike. */
+	public function matches_row_predicate( array $row, WP_Markdown_Native_Query_Predicate|WP_Markdown_Native_Query_Scalar_Predicate $predicate, WP_Markdown_Native_Table_Schema $schema ): bool {
+		return $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate
+			? true === $this->scalar_predicate_value( $row, $predicate, $schema )
+			: $this->matches( $row, array( $predicate ), $schema );
 	}
 
 	/** @return array<int,WP_Markdown_Native_Query_Subquery> */
@@ -2388,6 +2394,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'SUBSTRING' => in_array( null, $values, true ) ? null : substr( (string) $values[0], max( 0, (int) $values[1] - 1 ), (int) $values[2] ),
 			'SUBSTRING_INDEX' => in_array( null, $values, true ) ? null : $this->substring_index( (string) $values[0], (string) $values[1], (int) $values[2] ),
 			'CAST_UNSIGNED' => null === $values[0] ? null : $this->cast_unsigned( $values[0] ),
+			'CAST_SIGNED' => WP_Markdown_Native_Table_Schema::signed_integer( $values[0] ),
+			'CAST_CHAR' => null === $values[0] ? null : (string) $values[0],
 			'CAST_DECIMAL' => null === $values[0] ? null : $this->cast_decimal( $values[0], $values[1] ?? 10, $values[2] ?? 0 ),
 			'YEAR' => null === $values[0] ? null : substr( (string) $values[0], 0, 4 ),
 			'MONTH' => null === $values[0] ? null : substr( (string) $values[0], 5, 2 ),

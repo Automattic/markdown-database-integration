@@ -8,6 +8,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once __DIR__ . '/class-wp-markdown-native-table-statements.php';
 require_once __DIR__ . '/class-wp-markdown-native-table-insert-parser.php';
 
+/**
+ * @phpstan-import-type WriteRestriction from WP_Markdown_Native_Table_Write_Selection
+ */
 final class WP_Markdown_Native_Table_Mutation_Runtime {
 	private string $state_root;
 	private WP_Markdown_Native_Table_Index $index;
@@ -133,13 +136,18 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				return $this->failure( 'unsupported_unique_collation', 'mdi-native cannot enforce a persisted string or prefix unique key without its exact collation.' );
 			}
 			if ( null !== $insert->unless_exists() ) {
-				$existing = $table['provider']->read( new WP_Markdown_Native_Table_Access( $schema->column_names(), null, $schema->natural_order(), PHP_INT_MAX ) );
+				$unsupported = WP_Markdown_Native_Table_Write_Selection::unsupported( $insert->unless_exists(), $schema );
+				if ( null !== $unsupported ) {
+					return $this->failure( $unsupported['reason'], $unsupported['message'] );
+				}
+				$scalar_runtime = new WP_Markdown_Native_Query_Runtime( $this->registry );
+				$existing       = $table['provider']->read( new WP_Markdown_Native_Table_Access( $schema->column_names(), null, $schema->natural_order(), PHP_INT_MAX ) );
 				if ( $existing instanceof WP_Markdown_Query_Result ) {
 					return $existing;
 				}
 				$existing = is_array( $existing ) ? $existing : iterator_to_array( $existing, false );
 				foreach ( $existing as $row ) {
-					if ( is_array( $row ) && $this->restricts( $row, $insert->unless_exists(), $schema ) ) {
+					if ( WP_Markdown_Native_Table_Write_Selection::restricts( $row, $insert->unless_exists(), $schema, $scalar_runtime ) ) {
 						return WP_Markdown_Query_Result::mutated( 0 );
 					}
 				}
@@ -539,12 +547,9 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 		if ( $predicates instanceof WP_Markdown_Query_Result ) {
 			return $predicates;
 		}
-		foreach ( $predicates as $predicate ) {
-			foreach ( $this->predicate_columns( $predicate ) as $column ) {
-				if ( ! $schema->has_column( $column ) ) {
-					return $this->failure( 'unsupported_mutation_column', 'The WHERE restriction names a column outside the persisted table schema.' );
-				}
-			}
+		$unsupported = WP_Markdown_Native_Table_Write_Selection::unsupported( $predicates, $schema );
+		if ( null !== $unsupported ) {
+			return $this->failure( $unsupported['reason'], $unsupported['message'] );
 		}
 		foreach ( $write->values() as $column => $value ) {
 			if ( ! $schema->has_column( (string) $column ) ) {
@@ -585,7 +590,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			}
 			$rows = is_array( $rows ) ? $rows : iterator_to_array( $rows, false );
 			if ( null !== $write->derived_selection() ) {
-				$predicates = $this->materialize_derived_selection( $write->derived_selection(), $schema, $write->table(), $rows );
+				$predicates = $this->materialize_derived_selection( $write->derived_selection(), $schema, $write->table(), $rows, $scalar_runtime );
 				if ( $predicates instanceof WP_Markdown_Query_Result ) {
 					return $predicates;
 				}
@@ -594,7 +599,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				return WP_Markdown_Query_Result::mutated( 0 );
 			}
 
-			$selected = WP_Markdown_Native_Table_Write_Selection::selected_offsets( $rows, $predicates, $write, $schema );
+			$selected = WP_Markdown_Native_Table_Write_Selection::selected_offsets( $rows, $predicates, $write, $schema, $scalar_runtime );
 			if ( null === $selected ) {
 				return $this->failure( 'unsupported_order', 'The write ORDER BY names a column mdi-native cannot order.' );
 			}
@@ -607,8 +612,8 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					$retained[] = $row;
 					continue;
 				}
-				++$affected;
 				if ( ! $write->is_update() ) {
+					++$affected;
 					continue;
 				}
 				$updated = $row;
@@ -620,6 +625,10 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				}
 				if ( true !== $schema->validate_row( $updated ) ) {
 					return $this->failure( 'invalid_update_row', 'The UPDATE row is outside the persisted table schema.' );
+				}
+				// Like MySQL, a matched row that already holds the assigned values is not affected.
+				if ( $updated !== $row ) {
+					++$affected;
 				}
 				if ( null !== $updated_index ) {
 					$updated_index = WP_Markdown_Native_Table_Index::with_non_key_update( $updated_index, $row, $updated );
@@ -662,7 +671,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 	 *
 	 * @return array<int,WP_Markdown_Native_Table_Predicate>|WP_Markdown_Query_Result
 	 */
-	private function materialize_derived_selection( WP_Markdown_Native_Table_Derived_Selection $selection, WP_Markdown_Native_Table_Schema $schema, string $target_table, array $rows ): array|WP_Markdown_Query_Result {
+	private function materialize_derived_selection( WP_Markdown_Native_Table_Derived_Selection $selection, WP_Markdown_Native_Table_Schema $schema, string $target_table, array $rows, WP_Markdown_Native_Query_Runtime $scalar_runtime ): array|WP_Markdown_Query_Result {
 		$primary_key = $selection->primary_key();
 		if ( array( $primary_key ) !== $schema->identity_columns() ) {
 			return $this->failure( 'unsupported_derived_selection', 'mdi-native requires a single-column primary-key join.' );
@@ -727,7 +736,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 		if ( $plan->is_unsatisfiable() ) {
 			return array( new WP_Markdown_Native_Table_Predicate( $primary_key, array(), false ) );
 		}
-		$selected = array_values( array_filter( $rows, fn( array $row ): bool => $this->restricts( $row, $predicates, $schema ) ) );
+		$selected = array_values( array_filter( $rows, fn( array $row ): bool => WP_Markdown_Native_Table_Write_Selection::restricts( $row, $predicates, $schema, $scalar_runtime ) ) );
 		$selected = $schema->ordered_rows( $selected, $plan->order_by() );
 		if ( null === $selected ) {
 			return $this->failure( 'unsupported_derived_selection', 'mdi-native cannot apply the requested derived selection ordering.' );
@@ -771,8 +780,8 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 	 * this write path only turns its one projected column into its established
 	 * membership predicate.
 	 *
-	 * @param array<int,WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group|WP_Markdown_Native_Table_Subquery_Predicate> $predicates
-	 * @return array<int,WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group>|WP_Markdown_Query_Result
+	 * @param array<int,WriteRestriction> $predicates
+	 * @return array<int,WriteRestriction>|WP_Markdown_Query_Result
 	 */
 	private function resolve_subquery_predicates( array $predicates, WP_Markdown_Native_Table_Schema $schema, string $target_table ): array|WP_Markdown_Query_Result {
 		$resolved = array();
@@ -794,7 +803,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			}
 			$plan = $query_parser->lower( $predicate->query() );
 			if ( ! $plan instanceof WP_Markdown_Native_Query_Plan ) {
-				return $plan;
+				return $plan instanceof WP_Markdown_Query_Result ? $plan : $this->failure( 'unsupported_subquery_shape', 'mdi-native write subqueries must be uncorrelated single-table SELECTs.' );
 			}
 			if ( 0 === strcasecmp( $target_table, $plan->table() ) ) {
 				return $this->failure( 'unsupported_subquery_shape', 'mdi-native cannot materialize a write subquery from its target table before the mutation lock.' );
@@ -877,33 +886,6 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			$can_match = $can_match || 0 < $counts['empty'];
 		}
 		return ! $can_match;
-	}
-
-	/**
-	 * Decide whether one row satisfies every conjunctive restriction.
-	 *
-	 * @param array<string,mixed>                          $row        Canonical row.
-	 * @param array<int,WP_Markdown_Native_Table_Predicate> $predicates Restrictions.
-	 */
-	/**
-	 * @param array<int,WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group> $predicates
-	 */
-	private function restricts( array $row, array $predicates, WP_Markdown_Native_Table_Schema $schema ): bool {
-		return WP_Markdown_Native_Table_Write_Selection::restricts( $row, $predicates, $schema );
-	}
-
-	/** @param WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group $predicate @return array<int,string> */
-	private function predicate_columns( $predicate ): array {
-		if ( $predicate instanceof WP_Markdown_Native_Table_Predicate_Group ) {
-			$columns = array();
-			foreach ( $predicate->any() as $alternative ) {
-				foreach ( $this->predicate_columns( $alternative ) as $column ) {
-					$columns[] = $column;
-				}
-			}
-			return array_values( array_unique( $columns ) );
-		}
-		return array( $predicate->column() );
 	}
 
 	private function supports_unique_indexes( array $definition ): bool {

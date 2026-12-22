@@ -5,6 +5,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/**
+ * @phpstan-import-type WriteRestriction from WP_Markdown_Native_Table_Write_Selection
+ */
 final class WP_Markdown_Native_Table_Insert_Parser {
 	/** @var array<int,WP_Markdown_Native_SQL_Token> */
 	private array $tokens = array();
@@ -133,7 +136,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 					$values = $this->literal_assignments();
 				}
 			}
-			$predicates = isset( $derived_selection ) && null !== $derived_selection ? array() : $this->where_predicates();
+			$predicates = isset( $derived_selection ) ? array() : $this->where_predicates( $table );
 			$order_by = array();
 			if ( $this->is_word( 'ORDER' ) ) {
 				if ( isset( $derived_selection ) && null !== $derived_selection ) {
@@ -242,37 +245,29 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 	}
 
 	/**
-	 * Parse a bounded WHERE clause into conjunctive per-column predicates.
-	 *
-	 * Disjunctions must stay within one column so the restriction keeps the
-	 * engine's existing predicate semantics instead of a second evaluator.
-	 *
-	 * @return array<int,WP_Markdown_Native_Table_Predicate>
-	 */
-	/**
 	 * Parse a bounded WHERE clause with SQL precedence: AND binds tighter than OR.
 	 *
-	 * @return array<int,WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group|WP_Markdown_Native_Table_Subquery_Predicate>
+	 * @return array<int,WriteRestriction>
 	 */
-	private function where_predicates(): array {
+	private function where_predicates( string $table ): array {
 		if ( WP_Markdown_Native_SQL_Token::END === $this->current()->type()
 			|| 0 !== strcasecmp( 'WHERE', (string) $this->current()->value() ) ) {
 			return array();
 		}
 		$this->word( 'WHERE' );
 
-		$predicate = $this->where_disjunction();
+		$predicate = $this->where_disjunction( $table );
 		return $predicate instanceof WP_Markdown_Native_Table_Predicate_Group && $predicate->all()
 			? $predicate->any()
 			: array( $predicate );
 	}
 
-	/** @return WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group|WP_Markdown_Native_Table_Subquery_Predicate|null */
-	private function where_disjunction() {
-		$alternatives = array( $this->where_conjunction() );
+	/** @return WriteRestriction|null */
+	private function where_disjunction( string $table ) {
+		$alternatives = array( $this->where_conjunction( $table ) );
 		while ( $this->is_word( 'OR' ) ) {
 			++$this->position;
-			$alternatives[] = $this->where_conjunction();
+			$alternatives[] = $this->where_conjunction( $table );
 		}
 		$alternatives = array_values( array_filter( $alternatives ) );
 		if ( array() === $alternatives ) {
@@ -288,12 +283,12 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			: new WP_Markdown_Native_Table_Predicate_Group( $alternatives );
 	}
 
-	/** @return WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group|WP_Markdown_Native_Table_Subquery_Predicate|null */
-	private function where_conjunction() {
-		$terms = array( $this->where_factor() );
+	/** @return WriteRestriction|null */
+	private function where_conjunction( string $table ) {
+		$terms = array( $this->where_factor( $table ) );
 		while ( $this->is_word( 'AND' ) ) {
 			++$this->position;
-			$terms[] = $this->where_factor();
+			$terms[] = $this->where_factor( $table );
 		}
 		return 1 === count( $terms ) ? $terms[0] : new WP_Markdown_Native_Table_Predicate_Group( $terms, true );
 	}
@@ -308,13 +303,19 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		return false;
 	}
 
-	/** @return WP_Markdown_Native_Table_Predicate|WP_Markdown_Native_Table_Predicate_Group|WP_Markdown_Native_Table_Subquery_Predicate|null */
-	private function where_factor() {
+	/** @return WriteRestriction|null */
+	private function where_factor( string $table ) {
 		if ( WP_Markdown_Native_SQL_Token::LEFT_PAREN === $this->current()->type() ) {
 			++$this->position;
-			$group = $this->where_disjunction();
+			$group = $this->where_disjunction( $table );
 			$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 			return $group;
+		}
+		$parser        = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
+		$row_predicate = $parser->row_predicate( $table );
+		if ( null !== $row_predicate ) {
+			$this->position = $parser->position();
+			return $row_predicate;
 		}
 		$column = $this->identifier();
 		$token = $this->current();
@@ -489,7 +490,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		return $values;
 	}
 
-	/** @return array<int,WP_Markdown_Native_Table_Predicate>|null */
+	/** @return array<int,WriteRestriction>|null */
 	private function dual_absent_predicates( string $table ): ?array {
 		$this->word( 'WHERE' );
 		$this->type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
@@ -509,7 +510,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		if ( 0 !== strcasecmp( $from, $table ) ) {
 			throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $this->current()->sql_offset(), 'INSERT SELECT FROM DUAL can only absent-check the target table.' );
 		}
-		$predicates = $this->where_predicates();
+		$predicates = $this->where_predicates( $table );
 		if ( 0 === strcasecmp( 'LIMIT', (string) $this->current()->value() ) ) {
 			$this->word( 'LIMIT' );
 			$this->type( WP_Markdown_Native_SQL_Token::INTEGER );

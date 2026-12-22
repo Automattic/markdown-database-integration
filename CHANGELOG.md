@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.16.1] - 2026-12-22
+
+### Fixed
+- let waiting requests take the native write lock in turn
+
 ## [0.16.0] - 2026-12-22
 
 ### Added

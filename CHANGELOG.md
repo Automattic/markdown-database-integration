@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.17.1] - 2026-12-22
+
+### Fixed
+- finish upgrading older Agents API chat tables
+
 ## [0.17.0] - 2026-12-22
 
 ### Added

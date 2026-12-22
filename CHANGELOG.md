@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.17.0] - 2026-12-22
+
+### Added
+- support column default changes, constant written expressions, and scored join searches
+
 ## [0.16.1] - 2026-12-22
 
 ### Fixed

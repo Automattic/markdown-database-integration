@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.17.2] - 2026-12-22
+
+### Fixed
+- keep the drop-in when WordPress Studio starts a site
+
 ## [0.17.1] - 2026-12-22
 
 ### Fixed

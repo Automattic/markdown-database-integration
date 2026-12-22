@@ -6,6 +6,9 @@
  * before plugins load. Unknown backend identifiers fail closed.
  * Install this file as wp-content/db.php.
  *
+ * WordPress Studio replaces any db.php that doesn't contain SQLITE_DB_DROPIN_VERSION with its own
+ * when it starts a site. This mention is what makes it keep this file.
+ *
  * @studio-keep
  * @package Markdown_Database_Integration
  */

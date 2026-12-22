@@ -2348,7 +2348,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	public function evaluate_scalar( WP_Markdown_Native_Query_Scalar_Expression $expression, array $row, WP_Markdown_Native_Table_Schema $schema ): int|string|null {
 		$this->statement_now ??= gmdate( 'Y-m-d H:i:s' );
 		if ( WP_Markdown_Native_Scalar_Evaluator::supports( $expression ) ) {
-			return WP_Markdown_Native_Scalar_Evaluator::evaluate( $expression, $row );
+			return WP_Markdown_Native_Scalar_Evaluator::evaluate( $expression, $row, $schema );
 		}
 		$values = array_map(
 			fn( WP_Markdown_Native_Query_Scalar_Expression $argument ): int|string|null => $this->evaluate_scalar( $argument, $row, $schema ),
@@ -2363,7 +2363,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'COALESCE' => $this->first_non_null( $values ),
 			'SUBSTRING' => in_array( null, $values, true ) ? null : substr( (string) $values[0], max( 0, (int) $values[1] - 1 ), (int) $values[2] ),
 			'SUBSTRING_INDEX' => in_array( null, $values, true ) ? null : $this->substring_index( (string) $values[0], (string) $values[1], (int) $values[2] ),
-			'CAST_UNSIGNED' => null === $values[0] ? null : max( 0, (int) $values[0] ),
+			'CAST_UNSIGNED' => null === $values[0] ? null : $this->cast_unsigned( $values[0] ),
 			'CAST_DECIMAL' => null === $values[0] ? null : $this->cast_decimal( $values[0], $values[1] ?? 10, $values[2] ?? 0 ),
 			'YEAR' => null === $values[0] ? null : substr( (string) $values[0], 0, 4 ),
 			'MONTH' => null === $values[0] ? null : substr( (string) $values[0], 5, 2 ),
@@ -2399,7 +2399,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'REPLACE' => in_array( null, $values, true ) ? null : str_replace( (string) $values[1], (string) $values[2], (string) $values[0] ),
 			'LEFT' => in_array( null, $values, true ) ? null : $this->character_slice( (string) $values[0], 0, max( 0, (int) $values[1] ) ),
 			'RIGHT' => in_array( null, $values, true ) ? null : $this->character_slice( (string) $values[0], -(int) $values[1] ),
-			'LOCATE' => in_array( null, $values, true ) ? null : ( false === strpos( (string) $values[1], (string) $values[0] ) ? 0 : strpos( (string) $values[1], (string) $values[0] ) + 1 ),
+			'LOCATE' => in_array( null, $values, true ) ? null : $this->character_position( (string) $values[1], (string) $values[0] ),
 			'MD5' => null === $values[0] ? null : md5( (string) $values[0] ),
 			'SHA1' => null === $values[0] ? null : sha1( (string) $values[0] ),
 			'JSON_VALID' => null === $values[0] ? null : $this->json_valid( (string) $values[0] ),
@@ -2555,6 +2555,22 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		return preg_match_all( '/./us', $value, $matches ) ?: strlen( $value );
 	}
 
+	/** Integers above PHP's range stay decimal strings. */
+	private function cast_unsigned( int|string $value ): int|string {
+		$digits = ltrim( WP_Markdown_Native_Table_Schema::unsigned_integer( $value ), '0' );
+		return (string) (int) $digits === $digits ? (int) $digits : ( '' === $digits ? 0 : $digits );
+	}
+
+	/** One-based, case-insensitive character position, or zero when absent. */
+	private function character_position( string $value, string $search ): int {
+		if ( function_exists( 'mb_stripos' ) ) {
+			$position = mb_stripos( $value, $search, 0, 'UTF-8' );
+			return false === $position ? 0 : $position + 1;
+		}
+		$position = stripos( $value, $search );
+		return false === $position ? 0 : $this->character_length( substr( $value, 0, $position ) ) + 1;
+	}
+
 	private function character_slice( string $value, int $offset, ?int $length = null ): string {
 		if ( function_exists( 'mb_substr' ) ) { return mb_substr( $value, $offset, $length, 'UTF-8' ); }
 		preg_match_all( '/./us', $value, $matches );
@@ -2667,12 +2683,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	private function evaluate_case( WP_Markdown_Native_Query_Scalar_Expression $expression, array $row, WP_Markdown_Native_Table_Schema $schema ): int|string|null {
-		foreach ( $expression->branches() as $branch ) {
-			if ( $schema->matches( $row, $branch['predicates'] ) ) {
-				return $this->evaluate_scalar( $branch['value'], $row, $schema );
-			}
-		}
-		return null === $expression->else() ? null : $this->evaluate_scalar( $expression->else(), $row, $schema );
+		$branch = WP_Markdown_Native_Scalar_Evaluator::selected_branch( $expression, $row, $schema );
+		return null === $branch ? null : $this->evaluate_scalar( $branch, $row, $schema );
 	}
 
 	private function string_scalar( int|string|null $value ): ?string {

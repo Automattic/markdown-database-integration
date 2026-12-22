@@ -115,7 +115,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			$provider = $table['provider'];
 			$floors = $this->auto_increment_floors( $directory, $suffix );
 			foreach ( $insert->upsert_assignments() ?? array() as $assignment ) {
-				if ( ! $schema->has_column( $assignment['target'] ) || ( null !== $assignment['source'] && ! $schema->has_column( $assignment['source'] ) ) ) {
+				if ( ! $schema->has_column( $assignment['target'] ) ) {
 					return $this->failure( 'unsupported_column', 'The duplicate-key assignment references an undeclared column.' );
 				}
 				if ( $assignment['value'] instanceof WP_Markdown_Native_Query_Scalar_Expression ) {
@@ -225,15 +225,12 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					return $this->failure( 'duplicate_key', 'The INSERT row duplicates a persisted unique key.' );
 				}
 				$duplicate = $duplicates[0];
-				$updated = $rows[ $duplicate ];
-				$scalar_runtime = new WP_Markdown_Native_Query_Runtime( $this->registry, new WP_Markdown_Native_Query_Parser() );
+				$updated   = $rows[ $duplicate ];
 				foreach ( $upsert_assignments as $assignment ) {
 					// Existing-column references see earlier assignments; VALUES sees the proposed insert.
-					$value = match ( $assignment['kind'] ) {
-						'inserted' => $row[ $assignment['source'] ],
-						'expression' => $scalar_runtime->evaluate_scalar( $assignment['value'], $updated, $schema ),
-						default => $assignment['value'],
-					};
+					$value                            = $assignment['value'] instanceof WP_Markdown_Native_Query_Scalar_Expression
+						? WP_Markdown_Native_Scalar_Evaluator::evaluate( $assignment['value'], $updated + array( WP_Markdown_Native_Select_AST_Parser::INSERTED_SOURCE => $row ), $schema )
+						: $assignment['value'];
 					$updated[ $assignment['target'] ] = null === $value ? null : (string) $value;
 				}
 				if ( true !== $schema->validate_row( $updated ) ) {

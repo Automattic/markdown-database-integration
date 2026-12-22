@@ -231,7 +231,7 @@ final class WP_Markdown_Native_Table_Schema {
 			return $this->has_column( $predicate->column() )
 				&& in_array( $predicate->operator(), array( '=', '<>', '<', '<=', '>', '>=' ), true )
 				&& 1 === count( $predicate->values() )
-				&& null !== $this->signed_integer( $predicate->values()[0] );
+				&& null !== self::signed_integer( $predicate->values()[0] );
 		}
 		if ( in_array( $predicate->operator(), array( 'AND', 'OR' ), true ) ) {
 			if ( array() === $predicate->any() ) {
@@ -595,13 +595,16 @@ final class WP_Markdown_Native_Table_Schema {
 		if ( 'FALSE' === $predicate->operator() ) {
 			return false;
 		}
-		if ( 'SIGNED' === $predicate->cast() ) {
-			$left  = $this->signed_integer( $row[ $predicate->column() ] ?? null );
-			$right = $this->signed_integer( $predicate->values()[0] ?? null );
+		if ( null !== $predicate->cast() ) {
+			$unsigned = 'UNSIGNED' === $predicate->cast();
+			$left     = $row[ $predicate->column() ] ?? null;
+			$right    = $predicate->values()[0] ?? null;
+			$left     = $unsigned ? self::unsigned_integer( $left ) : self::signed_integer( $left );
+			$right    = $unsigned ? self::unsigned_integer( $right ) : self::signed_integer( $right );
 			if ( null === $left || null === $right ) {
 				return false;
 			}
-			$comparison = $left <=> $right;
+			$comparison = $unsigned ? strcmp( (string) $left, (string) $right ) : $left <=> $right;
 			return match ( $predicate->operator() ) {
 				'='  => 0 === $comparison,
 				'<>' => 0 !== $comparison,
@@ -691,7 +694,7 @@ final class WP_Markdown_Native_Table_Schema {
 	}
 
 	/** Convert a scalar the way MySQL's signed integer cast begins its comparison. */
-	private function signed_integer( mixed $value ): ?int {
+	private static function signed_integer( mixed $value ): ?int {
 		if ( null === $value ) {
 			return null;
 		}
@@ -715,6 +718,21 @@ final class WP_Markdown_Native_Table_Schema {
 		}
 		$integer = (int) $digits;
 		return $negative ? -$integer : $integer;
+	}
+
+	/**
+	 * Convert a scalar the way MySQL's unsigned integer cast does, as fixed-width
+	 * decimal digits because the range exceeds PHP's integers. Negative values
+	 * wrap around, so they compare as very large rather than as zero.
+	 */
+	public static function unsigned_integer( mixed $value ): ?string {
+		$signed = self::signed_integer( $value );
+		if ( null === $signed || PHP_INT_MAX !== $signed ) {
+			return null === $signed ? null : sprintf( '%020u', $signed );
+		}
+		preg_match( '/[0-9]+/', (string) $value, $match );
+		$digits = str_pad( ltrim( $match[0] ?? '', '0' ), 20, '0', STR_PAD_LEFT );
+		return strlen( $digits ) > 20 || strcmp( $digits, '18446744073709551615' ) > 0 ? '18446744073709551615' : $digits;
 	}
 
 	/**

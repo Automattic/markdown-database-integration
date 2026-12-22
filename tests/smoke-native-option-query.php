@@ -4,6 +4,7 @@ declare( strict_types=1 );
 
 define( 'ABSPATH', __DIR__ . '/' );
 require_once __DIR__ . '/../inc/native/class-wp-markdown-native-query-runtime.php';
+require_once __DIR__ . '/native-query-contention.php';
 require_once __DIR__ . '/support/compatibility/class-wp-markdown-query-compatibility-comparator.php';
 
 $GLOBALS['mdi_native_query_filter'] = null;
@@ -270,6 +271,19 @@ foreach ( $insert_ignore_workers as $index => $worker ) {
 }
 $insert_ignore_race = $runtime->execute( new WP_Markdown_Query_Request( "SELECT option_value, autoload FROM wp_options WHERE option_name = 'insert-ignore-race'" ) );
 
+$lock_sql = static fn( int $value, int $stale, string $name = 'agents_lock' ): string => "INSERT INTO `wp_options` (option_name, option_value, autoload) VALUES ('{$name}', '{$value}', 'no') ON DUPLICATE KEY UPDATE option_value = IF( CAST( option_value AS UNSIGNED ) <= {$stale}, VALUES(option_value), option_value )";
+$lock_take = static fn( int $value, int $stale ): mixed => $runtime->execute( new WP_Markdown_Query_Request( $lock_sql( $value, $stale ) ) )->return_value();
+$lock_value = static fn( string $name ): ?string => $runtime->execute( new WP_Markdown_Query_Request( "SELECT option_value FROM wp_options WHERE option_name = '{$name}'" ) )->wpdb_state()['last_result'][0]->option_value ?? null;
+$lock_steps = array( $lock_take( 1000, 940 ), $lock_take( 1010, 950 ), $lock_value( 'agents_lock' ), $lock_take( 2000, 1000 ), $lock_value( 'agents_lock' ), $lock_take( 2000, 2000 ) );
+$runtime->execute( new WP_Markdown_Query_Request( $lock_sql( -5, 940, 'negative_lock' ) ) );
+$negative_lock = $runtime->execute( new WP_Markdown_Query_Request( $lock_sql( 1, 940, 'negative_lock' ) ) );
+$free_lock_race = mdi_native_contend( $runtime, $root, array_map( static fn( int $value ): string => $lock_sql( $value, 2940, 'race_lock' ), range( 3001, 3004 ) ) );
+$stale_lock_race = mdi_native_contend( $runtime, $root, array_map( static fn( int $value ): string => $lock_sql( $value, 3940, 'race_lock' ), range( 4001, 4004 ) ) );
+$unsupported_locks = array_map(
+	static fn( string $assignment ): ?string => $runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_options (option_name, option_value, autoload) VALUES ('agents_lock', '9', 'no') ON DUPLICATE KEY UPDATE {$assignment}" ) )->diagnostic()['reason'] ?? null,
+	array( 'option_value = IF( CAST( option_value AS UNSIGNED ) > 1, VALUES(option_value), option_value )', 'option_value = IF( option_value <= 1, VALUES(option_value), option_value )', 'option_value = option_value + 1' )
+);
+
 $run_control_runtime = WP_Markdown_Native_Runtime_Factory::runtime( $root );
 $run_control_query = static fn( string $sql ): WP_Markdown_Query_Result => $run_control_runtime->execute( new WP_Markdown_Query_Request( $sql ) );
 $commit_lock_name = '_agents_api_run_lock_commit';
@@ -378,6 +392,11 @@ $checks = array(
 		&& array( true, true ) === $insert_ignore_results
 		&& in_array( $insert_ignore_race->wpdb_state()['last_result'][0]->option_value ?? null, array( 'winner-one', 'winner-two' ), true )
 		&& 'no' === ( $insert_ignore_race->wpdb_state()['last_result'][0]->autoload ?? null ),
+	'conditional option upserts insert, refuse a held lock, and replace a stale one' => array( 1, 0, '1000', 2, '2000', 0 ) === $lock_steps,
+	'unsigned casts wrap negative option values above every bound' => 0 === $negative_lock->return_value(),
+	'exactly one process takes a free lock' => array( '0', '0', '0', '1' ) === $free_lock_race,
+	'exactly one process takes over a stale lock' => array( '0', '0', '0', '2' ) === $stale_lock_race,
+	'other conditional option upserts fail closed' => array_fill( 0, 3, 'unsupported_option_upsert' ) === $unsupported_locks,
 	'AgentsAPI option run-control commit sequence preserves lock fencing and state' => 1 === $commit_insert->return_value()
 		&& 0 === $commit_begin->return_value()
 		&& $commit_lock_token === ( $commit_locked->wpdb_state()['last_result'][0]->option_value ?? null )

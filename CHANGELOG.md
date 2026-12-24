@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.17.3] - 2026-12-24
+
+### Fixed
+- support correlated COUNT(*) projections and IS NOT NULL in bounded writes
+
 ## [0.17.2] - 2026-12-22
 
 ### Fixed

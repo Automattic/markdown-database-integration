@@ -203,6 +203,22 @@ $multiplicity_right_schema = new WP_Markdown_Native_Table_Schema(
 $multiplicity_registry->register( 'wp_multiplicity_left', $multiplicity_left_schema, new MDI_Native_Join_Array_Provider( array( array( 'id' => 1 ), array( 'id' => 2 ) ), $multiplicity_left_schema ) );
 $multiplicity_registry->register( 'wp_multiplicity_right', $multiplicity_right_schema, new MDI_Native_Join_Array_Provider( array( array( 'row_id' => 1, 'left_id' => 1, 'label' => 'first' ), array( 'row_id' => 2, 'left_id' => 1, 'label' => 'second' ), array( 'row_id' => 3, 'left_id' => 3, 'label' => 'other' ) ), $multiplicity_right_schema ) );
 $multiplicity_runtime = new WP_Markdown_Native_Query_Runtime( $multiplicity_registry );
+// Correlated COUNT(*) beside a wildcard and LEFT JOIN (issue #501): row 3 has no children, and one read answers every outer row.
+$jobs_schema = new WP_Markdown_Native_Table_Schema( array( 'job_id' => $integer( array( '=', 'IN' ) ), 'parent_job_id' => new WP_Markdown_Native_Column( 8, true, 'is_int' ), 'status' => new WP_Markdown_Native_Column( 253, false, 'is_string' ) ), 'job_id' );
+$jobs_provider = new class( new MDI_Native_Join_Array_Provider( array( array( 'job_id' => 1, 'parent_job_id' => null, 'status' => 'done' ), array( 'job_id' => 2, 'parent_job_id' => 1, 'status' => 'done' ), array( 'job_id' => 3, 'parent_job_id' => 1, 'status' => 'failed' ), array( 'job_id' => 4, 'parent_job_id' => 2, 'status' => 'done' ) ), $jobs_schema ) ) implements WP_Markdown_Native_Table_Provider {
+	public int $reads = 0;
+	public function __construct( private WP_Markdown_Native_Table_Provider $inner ) {}
+	public function read( WP_Markdown_Native_Table_Access $access ): iterable|WP_Markdown_Query_Result {
+		++$this->reads;
+		return $this->inner->read( $access );
+	}
+};
+$multiplicity_registry->register( 'wp_jobs', $jobs_schema, $jobs_provider );
+$child_count_query = 'SELECT j.*, r.label, (SELECT COUNT(*) FROM wp_jobs c WHERE c.parent_job_id = j.job_id) AS child_count FROM wp_jobs j LEFT JOIN wp_multiplicity_right r ON j.job_id = r.left_id ORDER BY j.job_id ';
+$child_counts = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( $child_count_query . 'DESC LIMIT 2 OFFSET 1' ) );
+$child_count_reads = $jobs_provider->reads;
+$child_counts_first = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( $child_count_query . 'ASC LIMIT 1' ) );
+$uncorrelated_count = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( str_replace( 'c.parent_job_id = j.job_id', 'c.parent_job_id > j.job_id', $child_count_query ) . 'DESC' ) );
 $multiplicity = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id LIMIT 3' ) );
 $chained_outer = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label, s.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id LEFT JOIN wp_multiplicity_right s ON r.left_id=s.left_id' ) );
 $non_equality_left = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id > r.left_id' ) );
@@ -376,6 +392,14 @@ $checks = array(
 		array( 'label' => 'first', 'score' => '1' ),
 		array( 'label' => 'other', 'score' => '0' ),
 	) === array_map( 'get_object_vars', $search_join->wpdb_state()['last_result'] ),
+	'a correlated COUNT(*) projection counts children after wildcard columns, including zero' => array(
+		array( 'job_id' => '3', 'parent_job_id' => '1', 'status' => 'failed', 'label' => 'other', 'child_count' => '0' ),
+		array( 'job_id' => '2', 'parent_job_id' => '1', 'status' => 'done', 'label' => null, 'child_count' => '1' ),
+	) === array_map( 'get_object_vars', $child_counts->wpdb_state()['last_result'] )
+		&& array( 'job_id', 'parent_job_id', 'status', 'label', 'child_count' ) === array_column( $child_counts->wpdb_state()['col_info'], 'name' )
+		&& '2' === ( $child_counts_first->wpdb_state()['last_result'][0]->child_count ?? null ),
+	'a correlated COUNT(*) projection reads the counted table once' => 2 === $child_count_reads,
+	'a COUNT(*) projection without an equality correlation fails closed' => 'unsupported_subquery_shape' === ( $uncorrelated_count->diagnostic()['reason'] ?? null ),
 	'unknown JOIN aliases fail closed' => false === $unknown_alias->return_value()
 		&& 'unsupported_column' === ( $unknown_alias->diagnostic()['reason'] ?? null ),
 );

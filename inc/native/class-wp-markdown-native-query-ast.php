@@ -49,8 +49,14 @@ final class WP_Markdown_Native_SQL_Scalar_Expression {
 		private readonly int|string|null $literal = null,
 		private readonly array $arguments = array(),
 		private readonly array $branches = array(),
+		private readonly ?WP_Markdown_Native_SQL_Select $subquery = null,
 		private readonly ?self $else = null
 	) {}
+
+	/** The correlated SELECT COUNT(*) a COUNT_SUBQUERY expression evaluates. */
+	public function subquery(): ?WP_Markdown_Native_SQL_Select {
+		return $this->subquery;
+	}
 
 	public function kind(): string {
 		return $this->kind;
@@ -308,7 +314,7 @@ final class WP_Markdown_Native_SQL_Select {
 		return $this->orders[0]['column'] ?? null;
 	}
 
-	/** @return array<int,array{column:WP_Markdown_Native_SQL_Identifier,descending:bool}> */
+	/** @return array<int,array{column:WP_Markdown_Native_SQL_Identifier,descending:bool,numeric?:bool,like?:int|string|null,field?:array<int,int|string|null>|null,case?:array{branches:array<int,array{condition:WP_Markdown_Native_SQL_Boolean_Predicate,value:int}>,else:int,predicate?:bool}|null,expression?:WP_Markdown_Native_SQL_Scalar_Expression|null}> */
 	public function orders(): array {
 		return $this->orders;
 	}

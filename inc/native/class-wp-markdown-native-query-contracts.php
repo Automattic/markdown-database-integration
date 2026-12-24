@@ -101,8 +101,14 @@ final class WP_Markdown_Native_Query_Scalar_Expression {
 		private readonly array $arguments = array(),
 		private readonly array $branches = array(),
 		private readonly ?self $else = null,
-		private readonly ?string $source = null
+		private readonly ?string $source = null,
+		private readonly ?WP_Markdown_Native_Query_Plan $subquery = null
 	) {}
+
+	/** Row counts grouped by the inner correlation column; column() and source() name the outer one. */
+	public function subquery(): ?WP_Markdown_Native_Query_Plan {
+		return $this->subquery;
+	}
 
 	public function kind(): string {
 		return $this->kind;

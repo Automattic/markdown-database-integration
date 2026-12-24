@@ -78,7 +78,20 @@ $table_delete = $run( 'DELETE FROM wp_queue WHERE priority < 9 ORDER BY id DESC 
 $after_delete = $labels();
 $bad_order    = $run( 'UPDATE wp_queue SET label = NULL ORDER BY nonexistent_column LIMIT 1' );
 
+// Verbatim shape of the Action Scheduler unique_key release (issue #501): storage order differs from action_id order.
+$run( 'CREATE TABLE wp_actionscheduler_actions (action_id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT, status VARCHAR(20) NOT NULL, unique_key VARCHAR(40) NULL, PRIMARY KEY (action_id), UNIQUE KEY unique_key (unique_key))' );
+foreach ( array( "9, 'complete', 'k9'", "3, 'failed', 'k3'", "5, 'pending', 'k5'", "4, 'canceled', 'k4'", "1, 'complete', NULL" ) as $row ) {
+	$run( "INSERT INTO wp_actionscheduler_actions (action_id, status, unique_key) VALUES ({$row})" );
+}
+$release_keys = "UPDATE wp_actionscheduler_actions SET unique_key = NULL WHERE status IN ('complete', 'failed', 'canceled') AND unique_key IS NOT NULL ORDER BY action_id LIMIT ";
+$kept_keys    = static fn(): array => array_column( $run( 'SELECT unique_key FROM wp_actionscheduler_actions WHERE unique_key IS NOT NULL ORDER BY action_id' )->wpdb_state()['last_result'], 'unique_key' );
+$released     = array();
+foreach ( array( 2, 1000, 1000 ) as $limit ) {
+	$released[] = array( $run( $release_keys . $limit )->wpdb_state()['rows_affected'], $kept_keys() );
+}
+
 $checks = array(
+	'IS NOT NULL with IN releases exactly the first LIMIT unique keys in order' => array( array( 2, array( 'k5', 'k9' ) ), array( 1, array( 'k5' ) ), array( 0, array( 'k5' ) ) ) === $released,
 	'the Action Scheduler claim statement parses and claims one row' => 1 === $first->return_value() && array( $ids['oldest'] ) === $claimed_by( 'claim-one' ),
 	'ORDER BY post_date_gmt picks the next oldest due action'       => 1 === $second->return_value() && array( min( $ids['tie_high'], $ids['tie_low'] ) ) === $claimed_by( 'claim-two' ),
 	'equal dates fall back to ID ASC'                                => 1 === $third->return_value() && array( max( $ids['tie_high'], $ids['tie_low'] ) ) === $claimed_by( 'claim-three' ),

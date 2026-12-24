@@ -32,6 +32,7 @@ final class WP_Markdown_Native_Derived_Table_Provider implements WP_Markdown_Nat
 
 final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtime, WP_Markdown_Native_Transactional_Table_Support {
 	private const MAX_JOIN_CANDIDATE_PAIRS = 100000;
+	private const INTEGER_TYPES                       = array( 1, 2, 3, 8, 9 );
 	private const MAX_CORRELATED_SUBQUERY_EVALUATIONS = 10000;
 	/** The largest SQL request accepted by the native request boundary. */
 	public const MAX_SQL_BYTES = 67108864;
@@ -41,6 +42,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	private array $correlated_subquery_cache = array();
 	/** A child execution error must fail its enclosing statement, never filter a row. */
 	private ?WP_Markdown_Query_Result $correlated_subquery_failure = null;
+	/** @var \WeakMap<WP_Markdown_Native_Query_Scalar_Expression,array<string,string>>|null Counts by normalized correlation value. */
+	private ?\WeakMap $subquery_counts = null;
 	/** @var array<string,array{seed1:int,seed2:int}> */
 	private array $rand_states = array();
 	private WP_Markdown_Native_Schema_Introspection $schema_introspection;
@@ -400,6 +403,10 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 				? $this->count_result( 0, false )
 				: $this->result( array(), $projection, $plan->table(), $schema );
 		}
+		$count_error = $this->prepare_subquery_counts( $plan );
+		if ( null !== $count_error ) {
+			return $count_error;
+		}
 		if ( array() !== $plan->joins() ) {
 			return $this->execute_join( $plan );
 		}
@@ -423,7 +430,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		$outer_alias = $plan->table_alias() ?? $plan->table();
 		$outer_schemas = array( $outer_alias => $schema );
 		$projection = array( '*' ) === $plan->projection() ? $schema->column_names() : $plan->projection();
-		$scalar_projection = $plan->scalar_projection();
+		$scalar_projection = $this->expand_scalar_positions( $plan->scalar_projection(), array( '*' ) === $plan->projection() ? array( count( $projection ) ) : array_fill( 0, count( $projection ), 1 ) );
 		$scalar_columns = array();
 		foreach ( $scalar_projection as $scalar ) {
 			$scalar_columns = array_merge( $scalar_columns, $scalar['expression']->columns() );
@@ -718,7 +725,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		}
 		if ( array() !== $aggregates ) {
 			if ( null !== $plan->group_by() ) {
-				return $this->grouped_aggregate_result( $groups, $projection, $aggregates, $plan->having(), $plan->scalar_having(), $plan->table(), $schema, $plan->scalar_projection(), $plan->order_by(), $plan->limit_offset(), $plan->limit(), $plan->calculates_found_rows() );
+				return $this->grouped_aggregate_result( $groups, $projection, $aggregates, $plan->having(), $plan->scalar_having(), $plan->table(), $schema, $scalar_projection, $plan->order_by(), $plan->limit_offset(), $plan->limit(), $plan->calculates_found_rows() );
 			}
 			return $this->aggregate_result( $aggregate_state, $aggregates );
 		}
@@ -985,6 +992,58 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 
 	public function last_found_rows(): ?int {
 		return $this->last_found_rows;
+	}
+
+	/** Read each SELECT-list COUNT(*) subquery once, before any outer row needs its count. */
+	private function prepare_subquery_counts( WP_Markdown_Native_Query_Plan $plan ): ?WP_Markdown_Query_Result {
+		foreach ( array_merge( array_column( $plan->scalar_projection(), 'expression' ), array_filter( array_column( $plan->order_by(), 'expression' ) ) ) as $expression ) {
+			$query = $expression->subquery();
+			if ( null === $query ) {
+				continue;
+			}
+			$inner_column = (string) $query->group_by();
+			$inner        = $this->registry->table( $query->table() );
+			$outer        = $this->outer_table( $plan, $expression->source() );
+			if ( null === $inner || null === $outer ) {
+				return $this->failure( 'unsupported_table', 'mdi-native requires registered tables on both sides of a SELECT-list COUNT(*) subquery.' );
+			}
+			if ( ! $inner['schema']->has_column( $inner_column ) || ! $outer['schema']->has_column( (string) $expression->column() ) ) {
+				return $this->failure( 'unsupported_column', 'mdi-native cannot query the requested correlated COUNT(*) column.' );
+			}
+			// Integer identity needs no collation, so a count can never miss an equal value.
+			if ( ! in_array( $inner['schema']->column( $inner_column )->type(), self::INTEGER_TYPES, true )
+				|| ! in_array( $outer['schema']->column( (string) $expression->column() )->type(), self::INTEGER_TYPES, true )
+			) {
+				return $this->failure( 'unsupported_subquery_type', 'mdi-native correlates a SELECT-list COUNT(*) subquery on integer columns only.' );
+			}
+			$result = $this->execute_query_plan( $query );
+			if ( ! $result->succeeded() ) {
+				return $result;
+			}
+			$counts = array();
+			foreach ( $result->wpdb_state()['last_result'] as $row ) {
+				$key = WP_Markdown_Native_Runtime_Factory::normalize_signed( $row->{$inner_column} );
+				if ( null !== $key ) {
+					$counts[ $key ] = (string) ( (int) ( $counts[ $key ] ?? 0 ) + (int) $row->{'COUNT(*)'} );
+				}
+			}
+			$this->subquery_counts              ??= new \WeakMap();
+			$this->subquery_counts[ $expression ] = $counts;
+		}
+		return null;
+	}
+
+	/** @return array{schema:WP_Markdown_Native_Table_Schema,provider:WP_Markdown_Native_Table_Provider}|null */
+	private function outer_table( WP_Markdown_Native_Query_Plan $plan, ?string $source ): ?array {
+		if ( null === $source || ( $plan->table_alias() ?? $plan->table() ) === $source ) {
+			return null === $plan->derived() ? $this->registry->table( $plan->table() ) : null;
+		}
+		foreach ( $plan->joins() as $join ) {
+			if ( $source === $join->alias() ) {
+				return null === $join->derived() ? $this->registry->table( $join->table() ) : null;
+			}
+		}
+		return null;
 	}
 
 	/** Materialize uncorrelated subqueries once; correlated plans retain typed outer bindings. */
@@ -1407,12 +1466,15 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		$needed = array_fill_keys( array_keys( $sources ), array() );
 		$projection = array();
 		$projection_sources = array();
+		$projection_widths  = array();
 		foreach ( $plan->projection() as $index => $column ) {
 			$source = $plan->projection_sources()[ $index ] ?? null;
 			if ( null === $source || ! isset( $sources[ $source ] ) ) {
 				return $this->failure( 'unsupported_column', 'mdi-native cannot query the requested qualified column.' );
 			}
 			$columns = '*' === $column ? $sources[ $source ]['schema']->column_names() : array( $column );
+
+			$projection_widths[] = count( $columns );
 			foreach ( $columns as $expanded ) {
 				if ( ! $sources[ $source ]['schema']->has_column( $expanded ) ) {
 					return $this->failure( 'unsupported_column', 'mdi-native cannot query the requested qualified column.' );
@@ -1422,7 +1484,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 				$needed[ $source ][] = $expanded;
 			}
 		}
-		foreach ( $plan->scalar_projection() as $scalar ) {
+		$scalar_projection = $this->expand_scalar_positions( $plan->scalar_projection(), $projection_widths );
+		foreach ( $scalar_projection as $scalar ) {
 			if ( ! $this->add_join_scalar_columns( $scalar['expression'], $sources, $needed ) ) {
 				return $this->failure( 'unsupported_column', 'mdi-native cannot evaluate the requested JOIN scalar projection.' );
 			}
@@ -1741,7 +1804,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 				$value = $row[ $source ][ $column ];
 				$regular[] = array( $column => null === $value ? null : (string) $value );
 			}
-			$selected_row = $this->interleave_scalar_projection( $regular, $plan->scalar_projection(), fn( array $scalar ): array => array( $scalar['alias'] => $this->string_scalar( $this->evaluate_scalar( $scalar['expression'], $row, $sources ) ) ) );
+			$selected_row = $this->interleave_scalar_projection( $regular, $scalar_projection, fn( array $scalar ): array => array( $scalar['alias'] => $this->string_scalar( $this->evaluate_scalar( $scalar['expression'], $row, $sources ) ) ) );
 			$key = serialize( $selected_row );
 			if ( array() !== $plan->aggregates() || ! $plan->is_distinct() || ! isset( $seen[ $key ] ) ) {
 				$seen[ $key ] = true;
@@ -1817,7 +1880,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			$source = $projection_sources[ $index ];
 			$columns[] = array( 'name' => $column, 'table' => $sources[ $source ]['table'], 'type' => $sources[ $source ]['schema']->column( $column )->type() );
 		}
-		foreach ( $plan->scalar_projection() as $scalar ) {
+		foreach ( $scalar_projection as $scalar ) {
 			$source = $scalar['expression']->source() ?? $plan->table_alias() ?? $plan->table();
 			$metadata = $this->scalar_projection_column( $scalar, $sources[ $source ]['table'], $sources[ $source ]['schema'] );
 			array_splice( $columns, $scalar['position'], 0, array( $metadata ) );
@@ -2340,7 +2403,11 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		return array(
 			'name' => $scalar['alias'],
 			'table' => 'column' === $expression->kind() ? $table : '',
-			'type' => 'column' === $expression->kind() ? $schema->column( $expression->column() )->type() : 253,
+			'type'  => match ( $expression->kind() ) {
+				'column' => $schema->column( $expression->column() )->type(),
+				'COUNT_SUBQUERY' => 8,
+				default => 253,
+			},
 		);
 	}
 
@@ -2355,6 +2422,20 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			$scalar_projection,
 			fn( array $scalar ): array => array( $scalar['alias'] => $this->string_scalar( $this->evaluate_scalar( $scalar['expression'], $source, $schema ) ) )
 		);
+	}
+
+	/**
+	 * Move each scalar past every column a preceding wildcard expands to.
+	 *
+	 * @param array<int,array{expression:WP_Markdown_Native_Query_Scalar_Expression,alias:string,position:int}> $scalar_projection Scalars in SELECT-list order.
+	 * @param array<int,int> $widths Column count of each regular SELECT-list item.
+	 * @return array<int,array{expression:WP_Markdown_Native_Query_Scalar_Expression,alias:string,position:int}>
+	 */
+	private function expand_scalar_positions( array $scalar_projection, array $widths ): array {
+		foreach ( $scalar_projection as $index => $scalar ) {
+			$scalar_projection[ $index ]['position'] = $index + array_sum( array_slice( $widths, 0, $scalar['position'] - $index ) );
+		}
+		return $scalar_projection;
 	}
 
 	/** @param array<int,array> $regular @param array<int,array{position:int}> $scalar_projection */
@@ -2377,6 +2458,12 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	public function evaluate_scalar( WP_Markdown_Native_Query_Scalar_Expression $expression, array $row, WP_Markdown_Native_Table_Schema|array $schema ): int|string|null {
 		$this->statement_now ??= gmdate( 'Y-m-d H:i:s' );
 
+		if ( null !== $expression->subquery() ) {
+			$source = $expression->source();
+			$key    = WP_Markdown_Native_Runtime_Factory::normalize_signed( ( null === $source ? $row : $row[ $source ] )[ (string) $expression->column() ] ?? null );
+			// COUNT(*) over no rows is zero, which is also what a NULL correlation matches.
+			return null === $key ? '0' : ( $this->subquery_counts[ $expression ][ $key ] ?? '0' );
+		}
 		$operand = fn( WP_Markdown_Native_Query_Scalar_Expression $argument ): int|string|null => $this->evaluate_scalar( $argument, $row, $schema );
 		if ( WP_Markdown_Native_Scalar_Evaluator::defines( $expression ) ) {
 			return WP_Markdown_Native_Scalar_Evaluator::apply(

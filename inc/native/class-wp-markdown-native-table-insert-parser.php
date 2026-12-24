@@ -321,8 +321,10 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 		$token = $this->current();
 		if ( 0 === strcasecmp( 'IS', (string) $token->value() ) ) {
 			++$this->position;
-			if ( 0 === strcasecmp( 'NOT', (string) $this->current()->value() ) ) {
-				throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_predicate', $token->sql_offset(), 'Unsupported IS NOT restriction.' );
+			if ( $this->is_word( 'NOT' ) ) {
+				++$this->position;
+				$this->word( 'NULL' );
+				return new WP_Markdown_Native_Query_Predicate( $column, 'IS NOT NULL', array() );
 			}
 			$this->word( 'NULL' );
 			return new WP_Markdown_Native_Table_Predicate( $column, array(), true );

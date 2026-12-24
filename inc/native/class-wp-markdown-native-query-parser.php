@@ -689,9 +689,12 @@ final class WP_Markdown_Native_Select_AST_Parser {
 					continue;
 				}
 				if ( $this->matches_scalar_expression() ) {
+					$start               = $this->current;
+					$expression          = $this->scalar_value();
+					$label               = implode( '', array_map( static fn( WP_Markdown_Native_SQL_Token $token ): string => $token->lexeme(), array_slice( $this->tokens, $start, $this->current - $start ) ) );
 					$scalar_projection[] = array(
-						'expression' => $this->scalar_expression(),
-						'alias'      => $this->scalar_alias(),
+						'expression' => $expression,
+						'alias'      => $this->match_keyword( 'AS' ) || WP_Markdown_Native_SQL_Token::WORD === $this->current()->type() ? $this->unqualified_identifier()->name() : $label,
 						'position'   => count( $projection ) + count( $scalar_projection ),
 					);
 					continue;
@@ -869,7 +872,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			do {
 				$expression = null;
 				$parenthesized = $this->match_type( WP_Markdown_Native_SQL_Token::LEFT_PAREN );
-				$case = $this->match_keyword( 'CASE' ) ? $this->searched_case( true ) : null;
+				$case          = $this->case_order();
 				if ( null === $case && ( $parenthesized || $this->matches_function( 'EXISTS' ) ) ) {
 					$case = $this->predicate_order( $parenthesized );
 				}
@@ -1059,7 +1062,7 @@ final class WP_Markdown_Native_Select_AST_Parser {
 
 	private function matches_scalar_expression(): bool {
 		return WP_Markdown_Native_SQL_Token::LEFT_PAREN === $this->current()->type()
-			|| in_array( strtoupper( (string) $this->current()->value() ), array( 'CONCAT', 'COALESCE', 'SUBSTRING', 'SUBSTR', 'SUBSTRING_INDEX', 'CAST', 'YEAR', 'MONTH', 'DATE_FORMAT', 'DATE', 'TIME', 'NOW', 'UTC_TIMESTAMP', 'CURDATE', 'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'DATEDIFF', 'TIMESTAMPDIFF', 'DATE_ADD', 'DATE_SUB', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'WEEK', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'GREATEST', 'LEAST', 'IF', 'IFNULL', 'NULLIF', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'REPLACE', 'LEFT', 'RIGHT', 'LOCATE', 'INSTR', 'MD5', 'SHA1', 'JSON_VALID', 'ABS', 'ROUND', 'FLOOR', 'CEIL', 'MOD', 'POW', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN', 'ATAN2', 'RAND' ), true )
+			|| in_array( strtoupper( (string) $this->current()->value() ), array( 'CONCAT', 'COALESCE', 'SUBSTRING', 'SUBSTR', 'SUBSTRING_INDEX', 'CAST', 'YEAR', 'MONTH', 'DATE_FORMAT', 'DATE', 'TIME', 'NOW', 'UTC_TIMESTAMP', 'CURDATE', 'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'DATEDIFF', 'TIMESTAMPDIFF', 'DATE_ADD', 'DATE_SUB', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'WEEK', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'GREATEST', 'LEAST', 'IF', 'IFNULL', 'NULLIF', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'REPLACE', 'LEFT', 'RIGHT', 'LOCATE', 'INSTR', 'MD5', 'SHA1', 'JSON_VALID', 'JSON_REMOVE', 'JSON_CONTAINS_PATH', 'ABS', 'ROUND', 'FLOOR', 'CEIL', 'MOD', 'POW', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN', 'ATAN2', 'RAND' ), true )
 			&& WP_Markdown_Native_SQL_Token::LEFT_PAREN === ( $this->tokens[ $this->current + 1 ] ?? null )?->type()
 			|| ( WP_Markdown_Native_SQL_Token::KEYWORD === $this->current()->type() && 0 === strcasecmp( 'CASE', (string) $this->current()->value() ) );
 	}
@@ -1133,7 +1136,8 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			$this->expect_type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
 		}
 		$valid = match ( $function ) {
-			'CONCAT', 'COALESCE' => 2 <= count( $arguments ),
+			'CONCAT', 'COALESCE', 'JSON_REMOVE' => 2 <= count( $arguments ),
+			'JSON_CONTAINS_PATH' => 3 <= count( $arguments ),
 			'SUBSTRING', 'SUBSTR', 'SUBSTRING_INDEX' => 3 === count( $arguments ),
 			'YEAR', 'MONTH', 'DATE', 'TIME', 'FROM_UNIXTIME', 'DAY', 'DAYOFMONTH', 'DAYOFYEAR', 'WEEKDAY', 'SECOND', 'HOUR', 'MINUTE', 'DAYOFWEEK', 'LOWER', 'UPPER', 'TRIM', 'LENGTH', 'CHAR_LENGTH', 'MD5', 'SHA1', 'JSON_VALID', 'ABS', 'FLOOR', 'CEIL', 'SQRT', 'RADIANS', 'DEGREES', 'SIN', 'COS', 'TAN', 'ACOS', 'ASIN', 'ATAN' => 1 === count( $arguments ),
 			'UNIX_TIMESTAMP', 'RAND' => 0 === count( $arguments ) || 1 === count( $arguments ),
@@ -1308,6 +1312,11 @@ final class WP_Markdown_Native_Select_AST_Parser {
 		$start = $this->current;
 		try {
 			$groups = $parenthesized ? $this->boolean_disjunction( true ) : $this->boolean_predicate_term( true );
+			$term   = $groups[0][0] ?? null;
+			if ( $parenthesized && 1 === count( $groups ) && 1 === count( $groups[0] ) && $term instanceof WP_Markdown_Native_SQL_Scalar_Predicate && 'truth' === $term->operator() ) {
+				$this->current = $start;
+				return null;
+			}
 			return array(
 				'branches' => array( array( 'condition' => new WP_Markdown_Native_SQL_Boolean_Predicate( $groups ), 'value' => 1 ) ),
 				'else' => 0,
@@ -1317,6 +1326,20 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			if ( ! $parenthesized ) {
 				throw $error;
 			}
+			$this->current = $start;
+			return null;
+		}
+	}
+
+	/** Keep the specialized CASE ordering (including subqueries), then try scalar CASE. */
+	private function case_order(): ?array {
+		$start = $this->current;
+		if ( ! $this->match_keyword( 'CASE' ) ) {
+			return null;
+		}
+		try {
+			return $this->searched_case( true );
+		} catch ( WP_Markdown_Native_SQL_Parse_Error ) {
 			$this->current = $start;
 			return null;
 		}
@@ -1729,7 +1752,12 @@ final class WP_Markdown_Native_Select_AST_Parser {
 			foreach ( array( WP_Markdown_Native_SQL_Token::EQUALS => '=', WP_Markdown_Native_SQL_Token::NOT_EQUALS => '<>', WP_Markdown_Native_SQL_Token::LESS_EQUALS => '<=', WP_Markdown_Native_SQL_Token::GREATER_EQUALS => '>=', WP_Markdown_Native_SQL_Token::LESS_THAN => '<', WP_Markdown_Native_SQL_Token::GREATER_THAN => '>' ) as $type => $operator ) {
 				if ( $this->match_type( $type ) ) { return new WP_Markdown_Native_SQL_Scalar_Predicate( $left, $operator, $this->scalar_value() ); }
 			}
-			$this->unsupported( $this->current() );
+			if ( $this->match_keyword( 'IS' ) ) {
+				$operator = $this->match_keyword( 'NOT' ) ? 'IS NOT NULL' : 'IS NULL';
+				$this->expect_keyword( 'NULL' );
+				return new WP_Markdown_Native_SQL_Scalar_Predicate( $left, $operator, new WP_Markdown_Native_SQL_Scalar_Expression( 'literal', null, null ) );
+			}
+			return new WP_Markdown_Native_SQL_Scalar_Predicate( $left, 'truth', new WP_Markdown_Native_SQL_Scalar_Expression( 'literal', null, null ) );
 		}
 		$column = $this->identifier();
 		if ( $this->match_keyword( 'IS' ) ) {

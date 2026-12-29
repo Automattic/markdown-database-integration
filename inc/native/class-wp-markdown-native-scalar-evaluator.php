@@ -110,6 +110,12 @@ final class WP_Markdown_Native_Scalar_Evaluator {
 
 	/** Compare two scalar values with SQL's three truth values. */
 	public static function comparison( int|string|null $left, string $operator, int|string|null $right ): ?bool {
+		if ( 'IS NULL' === $operator || 'IS NOT NULL' === $operator ) {
+			return ( null === $left ) === ( 'IS NULL' === $operator );
+		}
+		if ( 'truth' === $operator ) {
+			return null === $left ? null : 0.0 !== (float) $left;
+		}
 		if ( null === $left || null === $right ) {
 			return null;
 		}

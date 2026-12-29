@@ -70,6 +70,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		$start = WP_Markdown_Operation_Profile::begin();
 		try {
 			return $this->execute_request( $request );
+		} catch ( WP_Markdown_Native_JSON_Error $error ) {
+			return $this->failure( 'unsupported_json_expression', $error->getMessage() );
 		} finally {
 			if ( null !== $start ) {
 				$elapsed = ( hrtime( true ) - $start ) / 1e6;
@@ -252,6 +254,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		$start = WP_Markdown_Operation_Profile::begin();
 		try {
 			return $this->execute_select_plan( $plan );
+		} catch ( WP_Markdown_Native_JSON_Error $error ) {
+			return $this->failure( 'unsupported_json_expression', $error->getMessage() );
 		} finally {
 			WP_Markdown_Operation_Profile::end( 'select_execute', $start );
 		}
@@ -338,7 +342,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	private function tableless_scalar_type( WP_Markdown_Native_Query_Scalar_Expression $expression, int|string|null $value ): int {
 		if ( null === $value ) { return 6; }
 		if ( 'literal' === $expression->kind() ) { return is_int( $value ) ? 3 : ( is_numeric( $value ) ? 246 : 253 ); }
-		return 'JSON_VALID' === $expression->kind() ? 8 : 253;
+		return in_array( $expression->kind(), array( 'JSON_VALID', 'JSON_CONTAINS_PATH' ), true ) ? 8 : 253;
 	}
 
 	/** Release this logical connection's root-scoped advisory locks. */
@@ -2405,7 +2409,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'table' => 'column' === $expression->kind() ? $table : '',
 			'type'  => match ( $expression->kind() ) {
 				'column' => $schema->column( $expression->column() )->type(),
-				'COUNT_SUBQUERY' => 8,
+				'COUNT_SUBQUERY', 'JSON_VALID', 'JSON_CONTAINS_PATH' => 8,
 				default => 253,
 			},
 		);
@@ -2520,7 +2524,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'LOCATE' => in_array( null, $values, true ) ? null : $this->character_position( (string) $values[1], (string) $values[0] ),
 			'MD5' => null === $values[0] ? null : md5( (string) $values[0] ),
 			'SHA1' => null === $values[0] ? null : sha1( (string) $values[0] ),
-			'JSON_VALID' => null === $values[0] ? null : $this->json_valid( (string) $values[0] ),
+			'JSON_VALID', 'JSON_REMOVE', 'JSON_CONTAINS_PATH' => WP_Markdown_Native_JSON::evaluate( $expression->kind(), $values ),
 			'ABS' => null === $values[0] ? null : $this->scalar_number( abs( $this->scalar_number( $values[0] ) ) ),
 			'ROUND' => null === $values[0] ? null : $this->scalar_number( round( $this->scalar_number( $values[0] ), (int) ( $values[1] ?? 0 ) ) ),
 			'FLOOR' => null === $values[0] ? null : $this->scalar_number( floor( $this->scalar_number( $values[0] ) ) ),
@@ -2553,14 +2557,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	private function json_valid( string $value ): string {
-		try {
-			// MySQL 8.4 accepts 100 containers and rejects the 101st. PHP counts
-			// the scalar below those containers too, hence the decode depth of 101.
-			json_decode( $value, true, 101, JSON_THROW_ON_ERROR );
-			return '1';
-		} catch ( JsonException ) {
-			return '0';
-		}
+		return (string) WP_Markdown_Native_JSON::evaluate( 'JSON_VALID', array( $value ) );
 	}
 
 	private function json_depth_exceeded( WP_Markdown_Native_Query_Scalar_Expression $expression ): bool {
@@ -2572,12 +2569,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	private function json_depth_exceeded_value( string $value ): bool {
-		try {
-			json_decode( $value, true, 101, JSON_THROW_ON_ERROR );
-			return false;
-		} catch ( JsonException $error ) {
-			return JSON_ERROR_DEPTH === $error->getCode();
-		}
+		return JSON_ERROR_DEPTH === WP_Markdown_Native_JSON::validate( $value );
 	}
 
 	private function mysql_json_depth_failure(): WP_Markdown_Query_Result {

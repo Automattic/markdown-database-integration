@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.18.0] - 2026-12-29
+
+### Added
+- support JSON path expressions in bounded updates
+
 ## [0.17.3] - 2026-12-24
 
 ### Fixed

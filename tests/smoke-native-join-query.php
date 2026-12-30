@@ -218,7 +218,7 @@ $child_count_query = 'SELECT j.*, r.label, (SELECT COUNT(*) FROM wp_jobs c WHERE
 $child_counts = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( $child_count_query . 'DESC LIMIT 2 OFFSET 1' ) );
 $child_count_reads = $jobs_provider->reads;
 $child_counts_first = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( $child_count_query . 'ASC LIMIT 1' ) );
-$uncorrelated_count = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( str_replace( 'c.parent_job_id = j.job_id', 'c.parent_job_id > j.job_id', $child_count_query ) . 'DESC' ) );
+$range_count = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( str_replace( 'c.parent_job_id = j.job_id', 'c.parent_job_id > j.job_id', $child_count_query ) . 'DESC' ) );
 $multiplicity = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id LIMIT 3' ) );
 $chained_outer = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label, s.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id=r.left_id LEFT JOIN wp_multiplicity_right s ON r.left_id=s.left_id' ) );
 $non_equality_left = $multiplicity_runtime->execute( new WP_Markdown_Query_Request( 'SELECT l.id, r.label FROM wp_multiplicity_left l LEFT JOIN wp_multiplicity_right r ON l.id > r.left_id' ) );
@@ -399,7 +399,7 @@ $checks = array(
 		&& array( 'job_id', 'parent_job_id', 'status', 'label', 'child_count' ) === array_column( $child_counts->wpdb_state()['col_info'], 'name' )
 		&& '2' === ( $child_counts_first->wpdb_state()['last_result'][0]->child_count ?? null ),
 	'a correlated COUNT(*) projection reads the counted table once' => 2 === $child_count_reads,
-	'a COUNT(*) projection without an equality correlation fails closed' => 'unsupported_subquery_shape' === ( $uncorrelated_count->diagnostic()['reason'] ?? null ),
+	'a COUNT(*) projection without an equality correlation counts per row' => array( '0', '0', '0', '1', '1' ) === array_column( $range_count->wpdb_state()['last_result'], 'child_count' ),
 	'unknown JOIN aliases fail closed' => false === $unknown_alias->return_value()
 		&& 'unsupported_column' === ( $unknown_alias->diagnostic()['reason'] ?? null ),
 );

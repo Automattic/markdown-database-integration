@@ -108,12 +108,17 @@ final class WP_Markdown_Native_Table_Predicate_Group {
 	}
 }
 
-/** A typed single-column IN predicate whose members come from a typed SELECT. */
+/** A typed single-column [NOT] IN predicate whose members come from a typed SELECT. */
 final class WP_Markdown_Native_Table_Subquery_Predicate {
 	public function __construct(
 		private readonly string $column,
-		private readonly WP_Markdown_Native_SQL_Select $query
+		private readonly WP_Markdown_Native_SQL_Select $query,
+		private readonly bool $negated = false
 	) {}
+
+	public function negated(): bool {
+		return $this->negated;
+	}
 
 	public function column(): string {
 		return $this->column;

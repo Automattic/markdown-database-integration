@@ -45,7 +45,31 @@ $runtime->execute( new WP_Markdown_Query_Request( 'CREATE TABLE wp_unique_labels
 $runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_unique_labels (id,label) VALUES (1,'original')" ) );
 $unsupported_unique = $runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_unique_labels (id,label) VALUES (1,'original') ON DUPLICATE KEY UPDATE label='caf\xC3\xA9'" ) );
 
+$runtime->execute( new WP_Markdown_Query_Request( "CREATE TABLE wp_seen (id int NOT NULL, name varchar(20) NOT NULL DEFAULT '', parent int NULL, bot tinyint NOT NULL DEFAULT 0, seen datetime NOT NULL, PRIMARY KEY (id))" ) );
+$see = static function ( string $values ) use ( $runtime ): ?array {
+	$written = $runtime->execute( new WP_Markdown_Query_Request( "INSERT INTO wp_seen (id, name, parent, bot, seen) VALUES ({$values}) ON DUPLICATE KEY UPDATE name = CASE WHEN VALUES(seen) >= seen AND LENGTH(VALUES(name)) > 0 THEN VALUES(name) ELSE name END, parent = COALESCE(VALUES(parent), parent), seen = GREATEST(seen, VALUES(seen))" ) );
+	$row     = $runtime->execute( new WP_Markdown_Query_Request( 'SELECT name, parent, seen FROM wp_seen WHERE id = 1' ) );
+	return $written->succeeded() ? array_values( $row->corpus_result()['rows'][0] ) : $written->diagnostic();
+};
+$see( "1, 'first', 5, 0, '2026-01-02 00:00:00'" );
+$seen = array(
+	'older' => $see( "1, 'stale', NULL, 0, '2026-01-01 00:00:00'" ),
+	'blank' => $see( "1, '', 6, 0, '2026-01-03 00:00:00'" ),
+	'newer' => $see( "1, 'latest', NULL, 0, '2026-01-04 00:00:00'" ),
+);
+$constant_rows = array();
+foreach ( array( '(1 = 0 OR bot = 0)', '(1 = 0 OR bot = 1)', '(1 = 1 OR bot = 1)', '1 = 0 AND bot = 0', '(1 = 0 AND bot = 0) OR bot = 0' ) as $where ) {
+	$result                  = $runtime->execute( new WP_Markdown_Query_Request( "SELECT id FROM wp_seen WHERE id = 1 AND ({$where})" ) );
+	$constant_rows[ $where ] = $result->succeeded() ? count( $result->corpus_result()['rows'] ) : $result->diagnostic();
+}
+
 $checks = array(
+	'duplicate assignments combine the proposed and stored rows in one expression' => array(
+		'older' => array( 'first', '5', '2026-01-02 00:00:00' ),
+		'blank' => array( 'first', '6', '2026-01-03 00:00:00' ),
+		'newer' => array( 'latest', '6', '2026-01-04 00:00:00' ),
+	) === $seen,
+	'a constant condition decides only its own alternative' => array( 1, 0, 1, 0, 1 ) === array_values( $constant_rows ),
 	'validated snapshots filter non-indexed equality and membership columns' => $unindexed_read->succeeded() && array( array( 'id' => '1' ) ) === $unindexed_read->corpus_result()['rows'] && $unindexed_membership->succeeded() && array( array( 'id' => '1' ), array( 'id' => '2' ) ) === $unindexed_membership->corpus_result()['rows'],
 	'literal assignments preserve fail-closed unique-key enforcement' => ! $unsupported_unique->succeeded() && 'unsupported_unique_collation' === $unsupported_unique->diagnostic()['reason'],
 	'literal NULL assignments clear only a conflicting row' => 2 === $cleared->return_value() && null === $cleared_row->corpus_result()['rows'][0]['title'],

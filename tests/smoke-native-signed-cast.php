@@ -42,7 +42,7 @@ $checks = array(
 	'signed casts truncate decimal suffixes' => '3,4' === $equal,
 	'signed casts preserve negative prefixes' => '1' === $negative,
 	'nonnumeric strings cast to zero' => '6' === $zero,
-	'other cast targets stay fail-closed' => str_starts_with( $unsigned, 'unsupported:' ),
+	'unsigned casts wrap negative prefixes' => '1,5,7,8' === $unsigned,
 	'arithmetic around a cast stays fail-closed' => str_starts_with( $expression, 'unsupported:' ),
 );
 

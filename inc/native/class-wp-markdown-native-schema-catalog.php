@@ -265,10 +265,30 @@ final class WP_Markdown_Native_Schema_Catalog {
 				$column_overlay['filter_validator'] ?? null
 			);
 		}
-		$primary = array_values( array_filter( $definition['indexes'], static fn( array $index ): bool => 'PRIMARY' === $index['name'] ) );
-		$natural_order = $overlay['natural_order'] ?? ( $primary[0]['columns'][0]['name'] ?? array_key_first( $columns ) );
-		$identity_columns = array_map( static fn( array $column ): string => $column['name'], $primary[0]['columns'] ?? array() );
+		$identity = self::identity_index( $definition );
+		$natural_order = $overlay['natural_order'] ?? ( $identity['columns'][0]['name'] ?? array_key_first( $columns ) );
+		$identity_columns = array_map( static fn( array $column ): string => $column['name'], $identity['columns'] ?? array() );
 		return new WP_Markdown_Native_Table_Schema( $columns, $natural_order, $overlay['order_columns'] ?? array(), $identity_columns, $definition );
+	}
+
+	/**
+	 * The key that identifies a row: the primary key or, as in InnoDB, the first
+	 * unique key whose columns are all NOT NULL.
+	 */
+	private static function identity_index( array $definition ): ?array {
+		$indexes = $definition['indexes'] ?? array();
+		foreach ( $indexes as $index ) {
+			if ( 'PRIMARY' === ( $index['name'] ?? null ) ) {
+				return $index;
+			}
+		}
+		foreach ( $indexes as $index ) {
+			$nullable = array_filter( $index['columns'], static fn( array $column ): bool => false !== ( $definition['columns'][ $column['name'] ]['nullable'] ?? null ) );
+			if ( true === ( $index['unique'] ?? false ) && array() === $nullable ) {
+				return $index;
+			}
+		}
+		return null;
 	}
 
 	/** Build the conservative execution contract supported by a generic JSON snapshot. */
@@ -277,9 +297,8 @@ final class WP_Markdown_Native_Schema_Catalog {
 		array $column_overlays = array(),
 		array $order_columns = array()
 	): ?WP_Markdown_Native_Table_Schema {
-		$primary = array_values( array_filter( $definition['indexes'] ?? array(), static fn( array $index ): bool => 'PRIMARY' === ( $index['name'] ?? null ) ) );
-		$identity_columns = $primary[0]['columns'] ?? array();
-		if ( 1 !== count( $primary ) || array() === $identity_columns ) {
+		$identity_columns = self::identity_index( $definition )['columns'] ?? array();
+		if ( array() === $identity_columns ) {
 			return null;
 		}
 		$identity = $identity_columns[0]['name'] ?? '';

@@ -1,5 +1,5 @@
 <?php
-/** Tables keyed by an exact ASCII string primary key are executable. */
+/** Tables keyed by an exact ASCII string primary key, or by a non-null unique key alone, are executable. */
 
 declare( strict_types=1 );
 
@@ -28,7 +28,23 @@ $prefix_keyed = $runtime->execute(
 );
 $prefix_query = $runtime->execute( new WP_Markdown_Query_Request( "SELECT name FROM wp_plugin_prefix_keyed WHERE name = 'x'", 'wp_' ) );
 
+// Without a primary key, the first unique key of NOT NULL columns identifies a row, as in InnoDB.
+$run = static fn( string $sql ): WP_Markdown_Query_Result => $runtime->execute( new WP_Markdown_Query_Request( $sql, 'wp_' ) );
+$run( 'CREATE TABLE wp_follows (session_id bigint(20) unsigned NOT NULL, user_id bigint(20) unsigned NOT NULL, following tinyint(1) NOT NULL, UNIQUE KEY session_user (session_id,user_id), KEY user_id (user_id,following))' );
+$no_follows = $run( 'DELETE FROM `wp_follows` WHERE session_id = 1' );
+foreach ( array( '1, 7, 0', '1, 7, 1', '1, 8, 1', '2, 7, 1' ) as $follow ) {
+	$run( "INSERT INTO `wp_follows` (session_id, user_id, following) VALUES ({$follow}) ON DUPLICATE KEY UPDATE following = VALUES(following)" );
+}
+$run( 'DELETE FROM `wp_follows` WHERE session_id = 2' );
+$follows = array_map( static fn( object $row ): array => array_map( 'intval', array_values( (array) $row ) ), $run( 'SELECT session_id, user_id, following FROM wp_follows ORDER BY user_id' )->wpdb_state()['last_result'] );
+$run( 'CREATE TABLE wp_nullable_unique (session_id bigint(20) unsigned NULL, UNIQUE KEY session (session_id))' );
+$nullable_unique = $run( 'SELECT session_id FROM wp_nullable_unique WHERE session_id = 1' );
+
 $checks = array(
+	'a table with only a non-null unique key upserts, reads and deletes' => 0 === $no_follows->return_value()
+		&& array( array( 1, 7, 1 ), array( 1, 8, 1 ) ) === $follows,
+	'a nullable unique key does not identify a row' => false === $nullable_unique->return_value()
+		&& 'unsupported_table' === ( $nullable_unique->diagnostic()['reason'] ?? null ),
 	'a string primary key accepts inserts' => 1 === $inserted->return_value()
 		&& 'probe value' === (string) ( $read->wpdb_state()['last_result'][0]->val ?? '' )
 		&& 'yes' === (string) ( $read->wpdb_state()['last_result'][0]->autoload ?? '' ),

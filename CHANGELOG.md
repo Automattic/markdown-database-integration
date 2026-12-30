@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.18.1] - 2026-12-30
+
+### Fixed
+- run tables whose only key is a non-null unique key
+
 ## [0.18.0] - 2026-12-29
 
 ### Added

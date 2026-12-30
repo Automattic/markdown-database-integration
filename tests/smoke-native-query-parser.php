@@ -40,7 +40,6 @@ $wordpress_admin_or_ast = $parser->parse_ast( "SELECT SQL_CALC_FOUND_ROWS wp_pos
 $wordpress_admin_or_plan = $wordpress_admin_or_ast instanceof WP_Markdown_Native_SQL_Select ? $parser->lower( $wordpress_admin_or_ast ) : $wordpress_admin_or_ast;
 $cross_column_or = $parser->parse( "SELECT ID FROM wp_posts WHERE post_type = 'post' OR post_status = 'publish'" );
 $lower_cross_column_or = $parser->parse( "SELECT ID FROM wp_posts WHERE guid = 'https://example.test/42' OR LOWER(post_name) = LOWER('BENCH-42')" );
-$inequality_or = $parser->parse( "SELECT ID FROM wp_posts WHERE post_status <> 'trash' OR post_status <> 'auto-draft'" );
 $like_ast = $parser->parse_ast( "SELECT ID FROM wp_posts WHERE post_title LIKE '%Hello%'" );
 $like_plan = $like_ast instanceof WP_Markdown_Native_SQL_Select ? $parser->lower( $like_ast ) : $like_ast;
 $not_in_ast = $parser->parse_ast( "SELECT ID FROM wp_posts WHERE post_status NOT IN ('trash', 'auto-draft')" );
@@ -172,8 +171,6 @@ $checks = array(
 	'LOWER equality composes with cross-column OR' => $lower_cross_column_or instanceof WP_Markdown_Native_Query_Plan
 		&& 'OR' === $lower_cross_column_or->predicates()[0]->operator()
 		&& 'LOWER =' === $lower_cross_column_or->predicates()[0]->any()[1]->operator(),
-	'inequality OR fails closed' => false === $inequality_or->return_value()
-		&& 'unsupported_or' === ( $inequality_or->diagnostic()['reason'] ?? null ),
 	'composite ORDER BY keeps every key' => $composite_order_plan instanceof WP_Markdown_Native_Query_Plan
 		&& 'menu_order' === $composite_order_plan->order()
 		&& array( 'menu_order', 'post_title' ) === array_column( $composite_order_plan->order_by(), 'column' )

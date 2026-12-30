@@ -24,8 +24,11 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			: $this->failure( 'unsupported_grammar', 'mdi-native requires one INSERT row for this table.' );
 	}
 
-	/** @return array<int,WP_Markdown_Native_Table_Insert>|WP_Markdown_Query_Result */
-	public function parse_rows( WP_Markdown_Query_Request $request ): array|WP_Markdown_Query_Result {
+	/**
+	 * @param null|callable(WP_Markdown_Native_SQL_Select):(array<int,array<int,string|null>>|WP_Markdown_Query_Result) $select Reads the rows of INSERT ... SELECT.
+	 * @return array<int,WP_Markdown_Native_Table_Insert>|WP_Markdown_Query_Result
+	 */
+	public function parse_rows( WP_Markdown_Query_Request $request, ?callable $select = null ): array|WP_Markdown_Query_Result {
 		$sql = trim( $request->sql() );
 		if ( str_ends_with( $sql, ';' ) ) {
 			$sql = rtrim( substr( $sql, 0, -1 ) );
@@ -53,7 +56,19 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			}
 			$table = $this->identifier();
 			$columns = $this->identifier_list();
-			if ( 0 === strcasecmp( 'SELECT', (string) $this->current()->value() ) ) {
+			$unless_exists = null;
+			if ( null !== $select && $this->is_word( 'SELECT' ) && ! $this->selects_from_dual() ) {
+				$parser = new WP_Markdown_Native_Select_AST_Parser( $this->tokens, $this->position );
+				$query  = $parser->parse_nested();
+				if ( ! $query instanceof WP_Markdown_Native_SQL_Select ) {
+					throw new WP_Markdown_Native_SQL_Parse_Error( 'unsupported_grammar', $this->current()->sql_offset(), 'INSERT SELECT requires a row projection.' );
+				}
+				$this->position = $parser->position();
+				$rows           = $select( $query );
+				if ( $rows instanceof WP_Markdown_Query_Result ) {
+					return $rows;
+				}
+			} elseif ( $this->is_word( 'SELECT' ) ) {
 				$this->word( 'SELECT' );
 				$rows = array( $this->select_literals() );
 				$this->word( 'FROM' );
@@ -71,7 +86,6 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 					}
 					++$this->position;
 				} while ( true );
-				$unless_exists = null;
 			}
 			$upsert_assignments = null;
 			if ( 0 === strcasecmp( 'ON', (string) $this->current()->value() ) ) {
@@ -337,7 +351,12 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			}
 			return new WP_Markdown_Native_Table_Predicate( $column, array( $value ), false, $comparison );
 		}
-		if ( 0 === strcasecmp( 'IN', (string) $token->value() ) ) {
+		$negated = $this->is_word( 'NOT' ) && 0 === strcasecmp( 'IN', (string) $this->tokens[ $this->position + 1 ]->value() )
+			&& 0 === strcasecmp( 'SELECT', (string) ( $this->tokens[ $this->position + 3 ] ?? null )?->value() );
+		if ( $negated ) {
+			++$this->position;
+		}
+		if ( $this->is_word( 'IN' ) ) {
 			++$this->position;
 			if ( WP_Markdown_Native_SQL_Token::LEFT_PAREN === $this->current()->type()
 				&& 0 === strcasecmp( 'SELECT', (string) $this->tokens[ $this->position + 1 ]->value() )
@@ -350,7 +369,7 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 				}
 				$this->position = $parser->position();
 				$this->type( WP_Markdown_Native_SQL_Token::RIGHT_PAREN );
-				return new WP_Markdown_Native_Table_Subquery_Predicate( $column, $query );
+				return new WP_Markdown_Native_Table_Subquery_Predicate( $column, $query, $negated );
 			}
 			$values = array();
 			foreach ( $this->literal_list() as $value ) {
@@ -490,6 +509,15 @@ final class WP_Markdown_Native_Table_Insert_Parser {
 			++$this->position;
 		} while ( true );
 		return $values;
+	}
+
+	private function selects_from_dual(): bool {
+		for ( $position = $this->position; isset( $this->tokens[ $position + 1 ] ); ++$position ) {
+			if ( WP_Markdown_Native_SQL_Token::STRING !== $this->tokens[ $position ]->type() && 0 === strcasecmp( 'FROM', (string) $this->tokens[ $position ]->value() ) ) {
+				return 0 === strcasecmp( 'DUAL', (string) $this->tokens[ $position + 1 ]->value() );
+			}
+		}
+		return false;
 	}
 
 	/** @return array<int,WriteRestriction>|null */

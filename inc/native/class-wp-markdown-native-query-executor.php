@@ -38,7 +38,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	public const MAX_SQL_BYTES = 67108864;
 	private ?int $last_found_rows = null;
 	private ?string $statement_now = null;
-	/** @var array<string,array{values:array<string,true>,has_null:bool}> */
+	/** @var array<string,array{values:array<string,true>,has_null:bool}|array<int,string|null>> */
 	private array $correlated_subquery_cache = array();
 	/** A child execution error must fail its enclosing statement, never filter a row. */
 	private ?WP_Markdown_Query_Result $correlated_subquery_failure = null;
@@ -253,7 +253,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	public function execute_plan( WP_Markdown_Native_Query_Plan|WP_Markdown_Native_Found_Rows_Plan $plan ): WP_Markdown_Query_Result {
 		$start = WP_Markdown_Operation_Profile::begin();
 		try {
-			return $this->execute_select_plan( $plan );
+			$result = $this->execute_select_plan( $plan );
+			return $this->correlated_subquery_failure ?? $result;
 		} catch ( WP_Markdown_Native_JSON_Error $error ) {
 			return $this->failure( 'unsupported_json_expression', $error->getMessage() );
 		} finally {
@@ -469,7 +470,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			}
 		}
 		foreach ( $subqueries as $subquery ) {
-			foreach ( $this->outer_correlation_columns( $subquery->query() )[ $outer_alias ] ?? array() as $column ) {
+			foreach ( $subquery->query()->outer_columns()[ $outer_alias ] ?? array() as $column ) {
 				$columns[] = $column;
 			}
 		}
@@ -558,7 +559,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		foreach ( $scalar_predicates as $predicate ) { $provider_projection = array_merge( $provider_projection, $predicate->columns() ); }
 		if ( null !== $boolean_predicate ) { $provider_projection = array_merge( $provider_projection, $boolean_predicate->columns() ); }
 		foreach ( $subqueries as $subquery ) {
-			$provider_projection = array_merge( $provider_projection, $this->outer_correlation_columns( $subquery->query() )[ $outer_alias ] ?? array() );
+			$provider_projection = array_merge( $provider_projection, $subquery->query()->outer_columns()[ $outer_alias ] ?? array() );
 		}
 		if ( array() === $plan->aggregates() ) { foreach ( $plan->scalar_having() as $predicate ) { $provider_projection = array_merge( $provider_projection, $predicate->columns() ); } }
 		foreach ( $plan->group_expressions() as $expression ) { $provider_projection = array_merge( $provider_projection, $expression->columns() ); }
@@ -880,7 +881,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	private function scalar_predicate_value( array $row, WP_Markdown_Native_Query_Scalar_Predicate $predicate, WP_Markdown_Native_Table_Schema|array $schema ): ?bool {
-		return WP_Markdown_Native_Scalar_Evaluator::comparison( $this->evaluate_scalar( $predicate->left(), $row, $schema ), $predicate->operator(), $this->evaluate_scalar( $predicate->right(), $row, $schema ) );
+		return WP_Markdown_Native_Scalar_Evaluator::matches( $predicate, fn( WP_Markdown_Native_Query_Scalar_Expression $operand ): int|string|null => $this->evaluate_scalar( $operand, $row, $schema ) );
 	}
 
 	private function matches_boolean_predicate( array $row, ?WP_Markdown_Native_Query_Boolean_Predicate $predicate, WP_Markdown_Native_Table_Schema $schema, array $subquery_matchers = array(), array $outer_rows = array(), array $outer_schemas = array() ): bool {
@@ -1001,10 +1002,10 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	/** Read each SELECT-list COUNT(*) subquery once, before any outer row needs its count. */
 	private function prepare_subquery_counts( WP_Markdown_Native_Query_Plan $plan ): ?WP_Markdown_Query_Result {
 		foreach ( array_merge( array_column( $plan->scalar_projection(), 'expression' ), array_filter( array_column( $plan->order_by(), 'expression' ) ) ) as $expression ) {
-			$query = $expression->subquery();
-			if ( null === $query ) {
+			if ( 'COUNT_SUBQUERY' !== $expression->kind() ) {
 				continue;
 			}
+			$query        = $expression->subquery();
 			$inner_column = (string) $query->group_by();
 			$inner        = $this->registry->table( $query->table() );
 			$outer        = $this->outer_table( $plan, $expression->source() );
@@ -1239,7 +1240,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 				$this->correlated_subquery_failure = $this->failure( 'correlated_subquery_cost', 'mdi-native cannot evaluate the requested correlated subquery within its bounded work budget.' );
 				return null;
 			}
-			$bound = $this->bind_outer_plan( $matcher['query'], $outer_rows, $outer_schemas );
+			$bound = $this->bind_outer_plan( $matcher['query'], $outer_rows );
 			if ( null === $bound ) {
 				$this->correlated_subquery_failure = $this->failure( 'unsupported_subquery_correlation', 'mdi-native cannot bind the requested correlated subquery.' );
 				return null;
@@ -1255,27 +1256,27 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	/** Bind outer aliases into predicate values without reserializing SQL. */
-	private function bind_outer_plan( WP_Markdown_Native_Query_Plan $plan, array $outer_rows, array $outer_schemas ): ?WP_Markdown_Native_Query_Plan {
+	private function bind_outer_plan( WP_Markdown_Native_Query_Plan $plan, array $outer_rows ): ?WP_Markdown_Native_Query_Plan {
 		$local_sources = array_fill_keys( array_merge( array( $plan->table_alias() ?? $plan->table() ), array_map( static fn( WP_Markdown_Native_Query_Join $join ): string => $join->alias(), $plan->joins() ) ), true );
 		$single_source = array() === $plan->joins() ? ( $plan->table_alias() ?? $plan->table() ) : null;
 		$bind = null;
 		$bind_scalar = null;
 		$bind_scalar_predicate = null;
-		$bind = function ( WP_Markdown_Native_Query_Predicate $predicate ) use ( $outer_rows, $outer_schemas, $local_sources, &$bind ): ?WP_Markdown_Native_Query_Predicate {
+		$bind = function ( WP_Markdown_Native_Query_Predicate $predicate ) use ( $outer_rows, $local_sources, &$bind ): ?WP_Markdown_Native_Query_Predicate {
 			$any = array();
 			foreach ( $predicate->any() as $nested ) { $bound = $bind( $nested ); if ( null === $bound ) { return null; } $any[] = $bound; }
 			$source = $predicate->comparison_source();
 			if ( null === $predicate->comparison_column() || null === $source || isset( $local_sources[ $source ] ) ) {
 				return new WP_Markdown_Native_Query_Predicate( $predicate->column(), $predicate->operator(), $predicate->values(), $predicate->source(), $any, $predicate->cast(), $predicate->comparison_column(), $predicate->comparison_source() );
 			}
-			if ( ! isset( $outer_rows[ $source ], $outer_schemas[ $source ] ) ) { return null; }
-			$value = $outer_rows[ $source ][ $predicate->comparison_column() ] ?? null;
+			if ( ! array_key_exists( $predicate->comparison_column(), $outer_rows[ $source ] ?? array() ) ) { return null; }
+			$value = $outer_rows[ $source ][ $predicate->comparison_column() ];
 			if ( null === $value ) {
 				return new WP_Markdown_Native_Query_Predicate( $predicate->column(), 'FALSE', array(), $predicate->source() );
 			}
 			return new WP_Markdown_Native_Query_Predicate( $predicate->column(), $predicate->operator(), array( $value ), $predicate->source(), $any, $predicate->cast() );
 		};
-		$bind_scalar = function ( WP_Markdown_Native_Query_Scalar_Expression $expression ) use ( $outer_rows, $outer_schemas, $local_sources, $single_source, &$bind, &$bind_scalar ): ?WP_Markdown_Native_Query_Scalar_Expression {
+		$bind_scalar = function ( WP_Markdown_Native_Query_Scalar_Expression $expression ) use ( $outer_rows, $local_sources, $single_source, &$bind, &$bind_scalar ): ?WP_Markdown_Native_Query_Scalar_Expression {
 			$arguments = array();
 			foreach ( $expression->arguments() as $argument ) { $bound = $bind_scalar( $argument ); if ( null === $bound ) { return null; } $arguments[] = $bound; }
 			$branches = array();
@@ -1302,10 +1303,10 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			if ( null !== $expression->else() && null === $else ) { return null; }
 			$source = $expression->source();
 			if ( 'column' === $expression->kind() && null !== $source && ! isset( $local_sources[ $source ] ) ) {
-				if ( ! isset( $outer_rows[ $source ], $outer_schemas[ $source ] ) || ! $outer_schemas[ $source ]->has_column( (string) $expression->column() ) ) { return null; }
-				return new WP_Markdown_Native_Query_Scalar_Expression( 'literal', null, $outer_rows[ $source ][ (string) $expression->column() ] ?? null, $arguments, $branches, $else );
+				if ( ! array_key_exists( (string) $expression->column(), $outer_rows[ $source ] ?? array() ) ) { return null; }
+				return new WP_Markdown_Native_Query_Scalar_Expression( 'literal', null, $outer_rows[ $source ][ (string) $expression->column() ], $arguments, $branches, $else );
 			}
-			return new WP_Markdown_Native_Query_Scalar_Expression( $expression->kind(), $expression->column(), $expression->literal(), $arguments, $branches, $else, $source === $single_source ? null : $source );
+			return new WP_Markdown_Native_Query_Scalar_Expression( $expression->kind(), $expression->column(), $expression->literal(), $arguments, $branches, $else, $source === $single_source ? null : $source, $expression->subquery() );
 		};
 		$bind_scalar_predicate = function ( WP_Markdown_Native_Query_Scalar_Predicate $predicate ) use ( &$bind_scalar ): ?WP_Markdown_Native_Query_Scalar_Predicate {
 			$left = $bind_scalar( $predicate->left() );
@@ -1535,7 +1536,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			}
 		}
 		foreach ( $plan->subqueries() as $subquery ) {
-			foreach ( $this->outer_correlation_columns( $subquery->query() ) as $correlation_source => $correlation_columns ) {
+			foreach ( $subquery->query()->outer_columns() as $correlation_source => $correlation_columns ) {
 				foreach ( $correlation_columns as $correlation_column ) {
 					if ( ! isset( $sources[ $correlation_source ] ) || ! $sources[ $correlation_source ]['schema']->has_column( $correlation_column ) ) {
 						return $this->failure( 'unsupported_column', 'mdi-native cannot load the requested correlated JOIN column.' );
@@ -1561,6 +1562,14 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			foreach ( $join->on_filters() as $filter ) {
 				if ( ! $this->add_join_predicate_columns( $filter, $sources, $needed ) ) {
 					return $this->failure( 'unsupported_lookup', 'mdi-native cannot apply the requested JOIN ON predicate.' );
+				}
+			}
+			foreach ( array_merge( array(), ...( $join->condition()?->groups() ?? array() ) ) as $term ) {
+				if ( $term instanceof WP_Markdown_Native_Query_Scalar_Predicate
+					? ! $this->add_join_scalar_columns( $term->left(), $sources, $needed ) || ! $this->add_join_scalar_columns( $term->right(), $sources, $needed )
+					: ! $this->add_join_predicate_columns( $term, $sources, $needed )
+				) {
+					return $this->failure( 'unsupported_lookup', 'mdi-native cannot apply the requested JOIN ON condition.' );
 				}
 			}
 		}
@@ -1654,7 +1663,8 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 					}
 				}
 				if ( array() === $values ) {
-					$rows = array();
+					$null_row = array_fill_keys( $needed[ $target_source ], null );
+					$rows     = $join->is_outer() ? array_map( static fn( array $row ): array => $row + array( $target_source => $null_row ), $rows ) : array();
 					$joined_sources[ $target_source ] = true;
 					continue;
 				}
@@ -1708,7 +1718,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			}
 			foreach ( $rows as $row_index => $row ) {
 				$matched = $row_matches[ $row_index ];
-				$matched = array_values( array_filter( $matched, function ( array $target_row ) use ( $row, $target_source, $join, $sources, $joined_sources ): bool { $combined = $row; $combined[ $target_source ] = $target_row; return $this->matches_join_predicates( $combined, $join->on_filters(), $sources, $joined_sources + array( $target_source => true ) ); } ) );
+				$matched = array_values( array_filter( $matched, function ( array $target_row ) use ( $row, $target_source, $join, $sources, $joined_sources ): bool { $combined = $row; $combined[ $target_source ] = $target_row; $available = $joined_sources + array( $target_source => true ); return $this->matches_join_predicates( $combined, $join->on_filters(), $sources, $available ) && $this->matches_join_boolean_predicate( $combined, $join->condition(), $sources, $available ); } ) );
 				if ( array() === $matched && $join->is_outer() ) {
 					$row[ $target_source ] = $null_row;
 					$joined[] = $row;
@@ -1919,7 +1929,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	private function add_subquery_columns( WP_Markdown_Native_Query_Subquery $term, array $sources, array &$needed ): bool {
-		$columns_by_source = $this->outer_correlation_columns( $term->query() );
+		$columns_by_source = $term->query()->outer_columns();
 		if ( null !== $term->column() ) {
 			$columns_by_source[ $term->source() ?? array_key_first( $sources ) ][] = $term->column();
 		}
@@ -1998,56 +2008,6 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			$term instanceof WP_Markdown_Native_Query_Subquery => isset( $subquery_matchers[ spl_object_id( $term ) ] ) && $this->matches_join_subqueries( $row, array( $subquery_matchers[ spl_object_id( $term ) ] ), $sources ),
 			default => $this->matches_join_predicates( $row, array( $term ), $sources, $joined_sources ),
 		} );
-	}
-
-	/** @return array<string,array<int,string>> */
-	private function outer_correlation_columns( WP_Markdown_Native_Query_Plan $plan ): array {
-		$columns = array();
-		$local_sources = array_fill_keys( array_merge( array( $plan->table_alias() ?? $plan->table() ), array_map( static fn( WP_Markdown_Native_Query_Join $join ): string => $join->alias(), $plan->joins() ) ), true );
-		$collect = function ( WP_Markdown_Native_Query_Predicate $predicate ) use ( &$columns, $local_sources, &$collect ): void {
-			if ( null !== $predicate->comparison_source() && null !== $predicate->comparison_column() && ! isset( $local_sources[ $predicate->comparison_source() ] ) ) {
-				$columns[ $predicate->comparison_source() ][] = $predicate->comparison_column();
-			}
-			foreach ( $predicate->any() as $nested ) { $collect( $nested ); }
-		};
-		$collect_scalar = function ( WP_Markdown_Native_Query_Scalar_Expression $expression ) use ( &$columns, $local_sources, &$collect, &$collect_scalar ): void {
-			if ( 'column' === $expression->kind() && null !== $expression->source() && ! isset( $local_sources[ $expression->source() ] ) ) {
-				$columns[ $expression->source() ][] = (string) $expression->column();
-			}
-			foreach ( $expression->arguments() as $argument ) { $collect_scalar( $argument ); }
-			foreach ( $expression->branches() as $branch ) {
-				foreach ( $branch['predicates'] as $predicate ) {
-					if ( $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate ) {
-						$collect_scalar( $predicate->left() );
-						$collect_scalar( $predicate->right() );
-					} else {
-						$collect( $predicate );
-					}
-				}
-				$collect_scalar( $branch['value'] );
-			}
-			if ( null !== $expression->else() ) { $collect_scalar( $expression->else() ); }
-		};
-		$collect_scalar_predicate = function ( WP_Markdown_Native_Query_Scalar_Predicate $predicate ) use ( &$collect_scalar ): void {
-			$collect_scalar( $predicate->left() );
-			$collect_scalar( $predicate->right() );
-		};
-		foreach ( $plan->predicates() as $predicate ) { $collect( $predicate ); }
-		foreach ( $plan->scalar_projection() as $scalar ) { $collect_scalar( $scalar['expression'] ); }
-		foreach ( array_merge( $plan->scalar_predicates(), $plan->scalar_having() ) as $predicate ) { $collect_scalar_predicate( $predicate ); }
-		if ( null !== $plan->group_expression() ) { $collect_scalar( $plan->group_expression() ); }
-		foreach ( $plan->order_by() as $order ) { if ( null !== ( $order['expression'] ?? null ) ) { $collect_scalar( $order['expression'] ); } }
-		if ( null !== $plan->boolean_predicate() ) {
-			foreach ( $plan->boolean_predicate()->groups() as $group ) {
-				foreach ( $group as $term ) {
-					if ( $term instanceof WP_Markdown_Native_Query_Predicate ) { $collect( $term ); }
-					if ( $term instanceof WP_Markdown_Native_Query_Scalar_Predicate ) { $collect_scalar_predicate( $term ); }
-				}
-			}
-		}
-		foreach ( $columns as &$source_columns ) { $source_columns = array_values( array_unique( $source_columns ) ); }
-		unset( $source_columns );
-		return $columns;
 	}
 
 	/** Apply each JOIN subquery matcher to the alias that owns its outer column. */
@@ -2168,7 +2128,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			if ( $this->predicate_uses_pattern( $predicate ) ) {
 				continue;
 			}
-			if ( in_array( $predicate->operator(), array( 'IS NULL', 'IS NOT NULL' ), true ) ) {
+			if ( in_array( $predicate->operator(), array( 'IS NULL', 'IS NOT NULL', 'FALSE' ), true ) ) {
 				continue;
 			}
 			if ( WP_Markdown_Native_Table_Schema::is_range_operator( $predicate->operator() ) || 'BETWEEN' === $predicate->operator() ) {
@@ -2191,6 +2151,10 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			if ( ( $snapshot || isset( $indexed[ $column ] ) )
 				&& ! $schema->is_lookup( $column )
 				&& $schema->allows_filter( $column, $predicate->operator(), $predicate->values() ) ) {
+				continue;
+			}
+			// An exclusion never seeks, so a key column only has to compare exactly.
+			if ( $snapshot && in_array( $predicate->operator(), array( 'NOT IN', '<>' ), true ) && $schema->allows_lookup( $column, 'IN', $predicate->values() ) ) {
 				continue;
 			}
 			return false;
@@ -2409,7 +2373,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'table' => 'column' === $expression->kind() ? $table : '',
 			'type'  => match ( $expression->kind() ) {
 				'column' => $schema->column( $expression->column() )->type(),
-				'COUNT_SUBQUERY', 'JSON_VALID', 'JSON_CONTAINS_PATH' => 8,
+				'COUNT_SUBQUERY', 'IN_SUBQUERY', 'NOT_IN_SUBQUERY', 'JSON_VALID', 'JSON_CONTAINS_PATH' => 8,
 				default => 253,
 			},
 		);
@@ -2462,6 +2426,9 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	public function evaluate_scalar( WP_Markdown_Native_Query_Scalar_Expression $expression, array $row, WP_Markdown_Native_Table_Schema|array $schema ): int|string|null {
 		$this->statement_now ??= gmdate( 'Y-m-d H:i:s' );
 
+		if ( null !== $expression->subquery() && 'COUNT_SUBQUERY' !== $expression->kind() ) {
+			return $this->evaluate_subquery( $expression, $row, $schema );
+		}
 		if ( null !== $expression->subquery() ) {
 			$source = $expression->source();
 			$key    = WP_Markdown_Native_Runtime_Factory::normalize_signed( ( null === $source ? $row : $row[ $source ] )[ (string) $expression->column() ] ?? null );
@@ -2509,19 +2476,18 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			'FROM_UNIXTIME' => null === $values[0] ? null : gmdate( 'Y-m-d H:i:s', (int) $values[0] ),
 			'NOW', 'UTC_TIMESTAMP' => $this->statement_now ?? gmdate( 'Y-m-d H:i:s' ),
 			'CURDATE' => substr( $this->statement_now ?? gmdate( 'Y-m-d H:i:s' ), 0, 10 ),
-			'GREATEST' => in_array( null, $values, true ) ? null : max( $values ),
 			'LEAST' => in_array( null, $values, true ) ? null : min( $values ),
 			'IF' => $this->scalar_number( $values[0] ) != 0.0 ? $values[1] : $values[2],
 			'IFNULL' => $values[0] ?? $values[1],
 			'LOWER' => null === $values[0] ? null : ( function_exists( 'mb_strtolower' ) ? mb_strtolower( (string) $values[0], 'UTF-8' ) : strtolower( (string) $values[0] ) ),
 			'UPPER' => null === $values[0] ? null : ( function_exists( 'mb_strtoupper' ) ? mb_strtoupper( (string) $values[0], 'UTF-8' ) : strtoupper( (string) $values[0] ) ),
 			'TRIM' => null === $values[0] ? null : trim( (string) $values[0] ),
-			'LENGTH' => null === $values[0] ? null : strlen( (string) $values[0] ),
 			'CHAR_LENGTH' => null === $values[0] ? null : $this->character_length( (string) $values[0] ),
 			'REPLACE' => in_array( null, $values, true ) ? null : str_replace( (string) $values[1], (string) $values[2], (string) $values[0] ),
 			'LEFT' => in_array( null, $values, true ) ? null : $this->character_slice( (string) $values[0], 0, max( 0, (int) $values[1] ) ),
 			'RIGHT' => in_array( null, $values, true ) ? null : $this->character_slice( (string) $values[0], -(int) $values[1] ),
 			'LOCATE' => in_array( null, $values, true ) ? null : $this->character_position( (string) $values[1], (string) $values[0] ),
+			'HEX' => $this->hexadecimal( $values[0], $expression->arguments()[0], $schema ),
 			'MD5' => null === $values[0] ? null : md5( (string) $values[0] ),
 			'SHA1' => null === $values[0] ? null : sha1( (string) $values[0] ),
 			'JSON_VALID', 'JSON_REMOVE', 'JSON_CONTAINS_PATH' => WP_Markdown_Native_JSON::evaluate( $expression->kind(), $values ),
@@ -2545,6 +2511,102 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 			default => throw new LogicException( 'Unsupported lowered scalar expression.' ),
 		};
 		return is_float( $value ) ? (string) $value : $value;
+	}
+
+	/**
+	 * Run a subquery for one row and report its value, or whether it holds the operand.
+	 *
+	 * @param WP_Markdown_Native_Table_Schema|array<string,array{schema:WP_Markdown_Native_Table_Schema}> $schema
+	 */
+	private function evaluate_subquery( WP_Markdown_Native_Query_Scalar_Expression $expression, array $row, WP_Markdown_Native_Table_Schema|array $schema ): int|string|null {
+		$arguments = $expression->arguments();
+		$member    = 'VALUE_SUBQUERY' === $expression->kind() ? null : array_shift( $arguments );
+		$outer     = array();
+		foreach ( $expression->subquery()->outer_columns() as $source => $columns ) {
+			foreach ( $columns as $column ) {
+				$outer[ $source ][ $column ] = $this->evaluate_scalar( array_shift( $arguments ), $row, $schema );
+			}
+		}
+		$values = $this->subquery_values( $expression->subquery(), $outer );
+		if ( null === $values ) {
+			return null;
+		}
+		if ( null === $member ) {
+			if ( 1 < count( $values ) ) {
+				$this->correlated_subquery_failure = $this->failure( 'subquery_cardinality', 'Subquery returns more than 1 row' );
+			}
+			return $values[0] ?? null;
+		}
+		$found = false;
+		$value = $this->evaluate_scalar( $member, $row, $schema );
+		foreach ( $values as $candidate ) {
+			$equal = WP_Markdown_Native_Scalar_Evaluator::matches(
+				new WP_Markdown_Native_Query_Scalar_Predicate( $member, '=', new WP_Markdown_Native_Query_Scalar_Expression( 'literal', null, $candidate ) ),
+				static fn( WP_Markdown_Native_Query_Scalar_Expression $operand ): int|string|null => $operand === $member ? $value : $candidate
+			);
+			if ( true === $equal ) {
+				$found = true;
+				break;
+			}
+			if ( null === $equal ) {
+				$found = null;
+			}
+		}
+		return null === $found ? null : (int) ( $found === ( 'IN_SUBQUERY' === $expression->kind() ) );
+	}
+
+	/**
+	 * The one column a subquery selects, read once for each set of outer values.
+	 *
+	 * @param array<string,array<string,int|string|null>> $outer
+	 * @return array<int,string|null>|null Null when the statement has to fail.
+	 */
+	private function subquery_values( WP_Markdown_Native_Query_Plan $query, array $outer ): ?array {
+		if ( null !== $this->correlated_subquery_failure ) {
+			return null;
+		}
+		$key = spl_object_id( $query ) . ':' . serialize( $outer );
+		if ( isset( $this->correlated_subquery_cache[ $key ] ) ) {
+			return $this->correlated_subquery_cache[ $key ];
+		}
+		if ( count( $this->correlated_subquery_cache ) >= $this->correlated_subquery_limit ) {
+			$this->correlated_subquery_failure = $this->failure( 'correlated_subquery_cost', 'mdi-native cannot evaluate the requested correlated subquery within its bounded work budget.' );
+			return null;
+		}
+		$bound = array() === $outer ? $query : $this->bind_outer_plan( $query, $outer );
+		if ( null === $bound ) {
+			$this->correlated_subquery_failure = $this->failure( 'unsupported_subquery_correlation', 'mdi-native cannot bind the requested correlated subquery.' );
+			return null;
+		}
+		$found_rows            = $this->last_found_rows;
+		$result                = $this->execute_query_plan( $bound );
+		$this->last_found_rows = $found_rows;
+		if ( ! $result->succeeded() ) {
+			$this->correlated_subquery_failure = $result;
+			return null;
+		}
+		$columns = $result->wpdb_state()['col_info'] ?? array();
+		if ( 1 !== count( $columns ) ) {
+			$this->correlated_subquery_failure = $this->failure( 'unsupported_subquery_shape', 'Operand should contain 1 column(s)' );
+			return null;
+		}
+		return $this->correlated_subquery_cache[ $key ] = array_map( static fn( object $row ): ?string => $row->{$columns[0]->name}, $result->wpdb_state()['last_result'] );
+	}
+
+	/**
+	 * HEX() spells a number's value and a string's bytes.
+	 *
+	 * @param WP_Markdown_Native_Table_Schema|array<string,array{schema:WP_Markdown_Native_Table_Schema}> $schema
+	 */
+	private function hexadecimal( int|string|null $value, WP_Markdown_Native_Query_Scalar_Expression $argument, WP_Markdown_Native_Table_Schema|array $schema ): ?string {
+		if ( null === $value ) {
+			return null;
+		}
+		if ( 'column' === $argument->kind() ) {
+			$table = is_array( $schema ) ? $schema[ (string) $argument->source() ]['schema'] : $schema;
+			$value = in_array( $table->column( (string) $argument->column() )->type(), self::INTEGER_TYPES, true ) ? (int) $value : (string) $value;
+		}
+		return strtoupper( is_int( $value ) ? dechex( $value ) : bin2hex( $value ) );
 	}
 
 	private function scalar_number( int|float|string|null $value ): int|string|null|float {

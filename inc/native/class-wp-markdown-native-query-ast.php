@@ -53,7 +53,7 @@ final class WP_Markdown_Native_SQL_Scalar_Expression {
 		private readonly ?self $else = null
 	) {}
 
-	/** The correlated SELECT COUNT(*) a COUNT_SUBQUERY expression evaluates. */
+	/** The SELECT whose one value, or whose membership, this expression reports. */
 	public function subquery(): ?WP_Markdown_Native_SQL_Select {
 		return $this->subquery;
 	}
@@ -205,8 +205,14 @@ final class WP_Markdown_Native_SQL_Join {
 		private readonly ?WP_Markdown_Native_SQL_Identifier $right,
 		private readonly bool $outer = false,
 		private readonly array $on_predicates = array(),
-		private readonly ?WP_Markdown_Native_SQL_Select $derived = null
+		private readonly ?WP_Markdown_Native_SQL_Select $derived = null,
+		private readonly ?WP_Markdown_Native_SQL_Boolean_Predicate $condition = null
 	) {}
+
+	/** The part of ON that compares computed values. */
+	public function condition(): ?WP_Markdown_Native_SQL_Boolean_Predicate {
+		return $this->condition;
+	}
 
 	public function table(): WP_Markdown_Native_SQL_Identifier {
 		return $this->table;

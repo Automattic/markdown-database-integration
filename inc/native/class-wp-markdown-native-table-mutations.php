@@ -39,7 +39,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 		if ( 1 === preg_match( '/^\s*(?:UPDATE|DELETE)\b/i', $request->sql() ) ) {
 			return $this->execute_write( $request );
 		}
-		$inserts = $this->parser->parse_rows( $request );
+		$inserts = $this->parser->parse_rows( $request, $this->selected_rows( ... ) );
 		if ( $inserts instanceof WP_Markdown_Query_Result ) {
 			return $inserts;
 		}
@@ -47,6 +47,23 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			return $this->execute_rows( $request, $inserts );
 		}
 		return $this->execute_insert( $request, $inserts[0] );
+	}
+
+	/**
+	 * Read every row of INSERT ... SELECT before the first is written.
+	 *
+	 * @return array<int,array<int,string|null>>|WP_Markdown_Query_Result
+	 */
+	private function selected_rows( WP_Markdown_Native_SQL_Select $query ): array|WP_Markdown_Query_Result {
+		$parser = new WP_Markdown_Native_Query_Parser();
+		$plan   = $parser->lower( $query, array(), fn( string $table ): array => array_keys( $this->registry->definition( $table )['columns'] ?? array() ) );
+		if ( ! $plan instanceof WP_Markdown_Native_Query_Plan ) {
+			return $plan instanceof WP_Markdown_Query_Result ? $plan : $this->failure( 'unsupported_grammar', 'INSERT SELECT requires a row projection.' );
+		}
+		$result = ( new WP_Markdown_Native_Query_Runtime( $this->registry, $parser ) )->execute_plan( $plan );
+		return $result->succeeded()
+			? array_map( static fn( object $row ): array => array_values( get_object_vars( $row ) ), $result->wpdb_state()['last_result'] )
+			: $result;
 	}
 
 	/**
@@ -128,6 +145,11 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					foreach ( $assignment['value']->columns() as $column ) {
 						if ( ! $schema->has_column( $column ) ) {
 							return $this->failure( 'unsupported_column', 'The duplicate-key assignment references an undeclared column.' );
+						}
+					}
+					foreach ( $assignment['value']->predicates() as $predicate ) {
+						if ( ! $schema->supports_predicate( $predicate ) ) {
+							return $this->failure( 'unsupported_predicate', 'The duplicate-key assignment uses an unsupported predicate.' );
 						}
 					}
 				}
@@ -834,6 +856,17 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				if ( null !== $value ) {
 					$values[] = $value;
 				}
+			}
+			if ( $predicate->negated() ) {
+				// Nothing is outside a list that holds NULL, and everything is outside an empty one.
+				$resolved[] = array() !== $values && count( $values ) === count( $rows )
+					? new WP_Markdown_Native_Query_Predicate( $predicate->column(), 'NOT IN', $values )
+					: new WP_Markdown_Native_Query_Scalar_Predicate(
+						new WP_Markdown_Native_Query_Scalar_Expression( 'literal', null, array() === $rows ? 1 : 0 ),
+						'truth',
+						new WP_Markdown_Native_Query_Scalar_Expression( 'literal' )
+					);
+				continue;
 			}
 			$resolved[] = new WP_Markdown_Native_Table_Predicate( $predicate->column(), $values, false );
 		}

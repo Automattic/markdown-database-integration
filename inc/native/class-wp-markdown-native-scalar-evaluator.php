@@ -6,18 +6,30 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 final class WP_Markdown_Native_Scalar_Evaluator {
-	private const ROW_LOCAL_KINDS = array( 'literal', 'column', 'COALESCE', 'ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE' );
+	private const ROW_LOCAL_KINDS = array( 'literal', 'column', 'COALESCE', 'ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'NULLIF', 'LENGTH', 'GREATEST' );
+
+	/** Functions whose result is always text, even when it is spelled with digits. */
+	private const TEXT_KINDS = array( 'HEX', 'CAST_CHAR', 'CONCAT', 'MD5', 'SHA1' );
 
 	/** Whether a writer may evaluate this expression over the row it is changing. */
 	public static function supports( WP_Markdown_Native_Query_Scalar_Expression $expression ): bool {
-		if ( 'IF' === $expression->kind() && array() !== $expression->branches() ) {
-			return null !== $expression->else() && self::supports( $expression->else() ) && self::supports( $expression->branches()[0]['value'] );
-		}
-		if ( ! in_array( $expression->kind(), self::ROW_LOCAL_KINDS, true ) ) {
+		if ( ! self::defines( $expression ) ) {
 			return false;
 		}
-		foreach ( $expression->arguments() as $argument ) {
-			if ( ! self::supports( $argument ) ) {
+		$operands = $expression->arguments();
+		foreach ( $expression->branches() as $branch ) {
+			$operands[] = $branch['value'];
+			foreach ( $branch['predicates'] as $predicate ) {
+				if ( $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate ) {
+					array_push( $operands, $predicate->left(), $predicate->right() );
+				}
+			}
+		}
+		if ( null !== $expression->else() ) {
+			$operands[] = $expression->else();
+		}
+		foreach ( $operands as $operand ) {
+			if ( ! self::supports( $operand ) ) {
 				return false;
 			}
 		}
@@ -26,7 +38,7 @@ final class WP_Markdown_Native_Scalar_Evaluator {
 
 	/** Whether apply() defines this kind, whatever its operands are. */
 	public static function defines( WP_Markdown_Native_Query_Scalar_Expression $expression ): bool {
-		return array() !== $expression->branches() || 'NULLIF' === $expression->kind() || in_array( $expression->kind(), self::ROW_LOCAL_KINDS, true );
+		return array() !== $expression->branches() || in_array( $expression->kind(), self::ROW_LOCAL_KINDS, true );
 	}
 
 	/** @param array<string,mixed> $row */
@@ -62,6 +74,8 @@ final class WP_Markdown_Native_Scalar_Evaluator {
 				: ( $row[ $expression->source() ][ (string) $expression->column() ] ?? null ),
 			'COALESCE' => self::first_non_null( $values ),
 			'NULLIF' => true === self::comparison( $values[0], '=', $values[1] ) ? null : $values[0],
+			'LENGTH' => null === $values[0] ? null : strlen( (string) $values[0] ),
+			'GREATEST' => in_array( null, $values, true ) ? null : max( $values ),
 			'ADD' => in_array( null, $values, true ) ? null : self::number( self::number( $values[0] ) + self::number( $values[1] ) ),
 			'SUBTRACT' => in_array( null, $values, true ) ? null : self::number( self::number( $values[0] ) - self::number( $values[1] ) ),
 			'MULTIPLY' => in_array( null, $values, true ) ? null : self::number( self::number( $values[0] ) * self::number( $values[1] ) ),
@@ -106,6 +120,21 @@ final class WP_Markdown_Native_Scalar_Evaluator {
 			}
 		}
 		return self::apply( $expression, array(), array( self::class, 'constant' ), static fn(): bool => false );
+	}
+
+	/**
+	 * Decide one scalar comparison with SQL's three truth values.
+	 *
+	 * @param callable(WP_Markdown_Native_Query_Scalar_Expression):(int|string|null) $operand
+	 */
+	public static function matches( WP_Markdown_Native_Query_Scalar_Predicate $predicate, callable $operand ): ?bool {
+		$left  = $operand( $predicate->left() );
+		$right = $operand( $predicate->right() );
+		// Text made of digits is still text: HEX() of two strings must not be equal as floats.
+		if ( is_string( $left ) && is_string( $right ) && ( in_array( $predicate->left()->kind(), self::TEXT_KINDS, true ) || in_array( $predicate->right()->kind(), self::TEXT_KINDS, true ) ) ) {
+			return self::comparison( strcasecmp( $left, $right ) <=> 0, $predicate->operator(), 0 );
+		}
+		return self::comparison( $left, $predicate->operator(), $right );
 	}
 
 	/** Compare two scalar values with SQL's three truth values. */
@@ -160,7 +189,7 @@ final class WP_Markdown_Native_Scalar_Evaluator {
 		foreach ( $expression->branches() as $branch ) {
 			foreach ( $branch['predicates'] as $predicate ) {
 				$matched = $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate
-					? self::comparison( $operand( $predicate->left() ), $predicate->operator(), $operand( $predicate->right() ) )
+					? self::matches( $predicate, $operand )
 					: $matches( $predicate );
 				if ( true !== $matched ) {
 					continue 2;

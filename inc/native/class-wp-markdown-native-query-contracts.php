@@ -105,7 +105,12 @@ final class WP_Markdown_Native_Query_Scalar_Expression {
 		private readonly ?WP_Markdown_Native_Query_Plan $subquery = null
 	) {}
 
-	/** Row counts grouped by the inner correlation column; column() and source() name the outer one. */
+	/**
+	 * COUNT_SUBQUERY holds row counts grouped by the inner correlation column, and
+	 * column() and source() name the outer one. VALUE_SUBQUERY, IN_SUBQUERY and
+	 * NOT_IN_SUBQUERY hold the SELECT itself, and end their arguments with the
+	 * outer columns it reads.
+	 */
 	public function subquery(): ?WP_Markdown_Native_Query_Plan {
 		return $this->subquery;
 	}
@@ -220,8 +225,14 @@ final class WP_Markdown_Native_Query_Join {
 		private readonly ?string $right_column,
 		private readonly bool $outer = false,
 		private readonly array $on_filters = array(),
-		private readonly ?WP_Markdown_Native_Query_Plan $derived = null
+		private readonly ?WP_Markdown_Native_Query_Plan $derived = null,
+		private readonly ?WP_Markdown_Native_Query_Boolean_Predicate $condition = null
 	) {}
+
+	/** The part of ON that compares computed values. */
+	public function condition(): ?WP_Markdown_Native_Query_Boolean_Predicate {
+		return $this->condition;
+	}
 
 	public function table(): string {
 		return $this->table;
@@ -428,6 +439,56 @@ final class WP_Markdown_Native_Query_Plan {
 	public function union_order_by(): array { return $this->union_order_by; }
 	public function union_limit(): ?int { return $this->union_limit; }
 	public function union_limit_offset(): int { return $this->union_limit_offset; }
+
+	/** Columns of an enclosing SELECT this one reads, by source. @return array<string,array<int,string>> */
+	public function outer_columns(): array {
+		$columns = array();
+		$local_sources = array_fill_keys( array_merge( array( $this->table_alias() ?? $this->table() ), array_map( static fn( WP_Markdown_Native_Query_Join $join ): string => $join->alias(), $this->joins() ) ), true );
+		$collect = function ( WP_Markdown_Native_Query_Predicate $predicate ) use ( &$columns, $local_sources, &$collect ): void {
+			if ( null !== $predicate->comparison_source() && null !== $predicate->comparison_column() && ! isset( $local_sources[ $predicate->comparison_source() ] ) ) {
+				$columns[ $predicate->comparison_source() ][] = $predicate->comparison_column();
+			}
+			foreach ( $predicate->any() as $nested ) { $collect( $nested ); }
+		};
+		$collect_scalar = function ( WP_Markdown_Native_Query_Scalar_Expression $expression ) use ( &$columns, $local_sources, &$collect, &$collect_scalar ): void {
+			if ( 'column' === $expression->kind() && null !== $expression->source() && ! isset( $local_sources[ $expression->source() ] ) ) {
+				$columns[ $expression->source() ][] = (string) $expression->column();
+			}
+			foreach ( $expression->arguments() as $argument ) { $collect_scalar( $argument ); }
+			foreach ( $expression->branches() as $branch ) {
+				foreach ( $branch['predicates'] as $predicate ) {
+					if ( $predicate instanceof WP_Markdown_Native_Query_Scalar_Predicate ) {
+						$collect_scalar( $predicate->left() );
+						$collect_scalar( $predicate->right() );
+					} else {
+						$collect( $predicate );
+					}
+				}
+				$collect_scalar( $branch['value'] );
+			}
+			if ( null !== $expression->else() ) { $collect_scalar( $expression->else() ); }
+		};
+		$collect_scalar_predicate = function ( WP_Markdown_Native_Query_Scalar_Predicate $predicate ) use ( &$collect_scalar ): void {
+			$collect_scalar( $predicate->left() );
+			$collect_scalar( $predicate->right() );
+		};
+		foreach ( $this->predicates() as $predicate ) { $collect( $predicate ); }
+		foreach ( $this->scalar_projection() as $scalar ) { $collect_scalar( $scalar['expression'] ); }
+		foreach ( array_merge( $this->scalar_predicates(), $this->scalar_having() ) as $predicate ) { $collect_scalar_predicate( $predicate ); }
+		if ( null !== $this->group_expression() ) { $collect_scalar( $this->group_expression() ); }
+		foreach ( $this->order_by() as $order ) { if ( null !== ( $order['expression'] ?? null ) ) { $collect_scalar( $order['expression'] ); } }
+		if ( null !== $this->boolean_predicate() ) {
+			foreach ( $this->boolean_predicate()->groups() as $group ) {
+				foreach ( $group as $term ) {
+					if ( $term instanceof WP_Markdown_Native_Query_Predicate ) { $collect( $term ); }
+					if ( $term instanceof WP_Markdown_Native_Query_Scalar_Predicate ) { $collect_scalar_predicate( $term ); }
+				}
+			}
+		}
+		foreach ( $columns as &$source_columns ) { $source_columns = array_values( array_unique( $source_columns ) ); }
+		unset( $source_columns );
+		return $columns;
+	}
 }
 
 final class WP_Markdown_Native_Table_Access {

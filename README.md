@@ -143,7 +143,9 @@ The executor still applies the query's filters, ordering, and limits.
 Bounded reads retain at most `LIMIT + OFFSET` matching rows, and plain
 `COUNT(*)` counts matches without retaining them. Queries that need the full
 matching set, such as grouped aggregates, still use the existing evaluation
-path over those candidates. The `_tables/.index/*.offsets` files are disposable:
+path over those candidates. Snapshots under 256 KB are read whole. Inserts keep
+the sidecar current; an update or delete leaves it stale, and the next eligible
+read rebuilds it. The `_tables/.index/*.offsets` files are disposable:
 a missing, stale, or damaged sidecar falls back to a validated snapshot scan
 and is rebuilt from it. Back up the snapshots and schemas, not the indexes.
 

@@ -37,6 +37,8 @@ $runtime = WP_Markdown_Native_Runtime_Factory::runtime( $root );
 $query = static fn( string $sql ): WP_Markdown_Query_Result => issue_507_query( $runtime, $sql );
 $query( 'CREATE TABLE wp_messages (id BIGINT NOT NULL AUTO_INCREMENT, session_id BIGINT NULL, topic VARCHAR(32) NOT NULL, seq INT NOT NULL, body TEXT NULL, PRIMARY KEY (id), KEY session_messages (session_id, seq), KEY topics (topic(3)))' );
 $query( "INSERT INTO wp_messages (session_id, topic, seq, body) VALUES (7, 'abcd', 1, 'a'), (8, 'abce', 4, NULL), (7, 'abcd', 1, 'b'), (7, 'abce', 3, 'c'), (NULL, 'abce', 2, NULL)" );
+// Small snapshots are scanned, so give this one a large row that no query selects.
+$query( "INSERT INTO wp_messages (session_id, topic, seq, body) VALUES (NULL, 'zzzz', 0, '" . str_repeat( 'x', WP_Markdown_Native_Table_Offsets::MIN_SNAPSHOT_BYTES ) . "')" );
 $path = $root . '/_tables/messages.json';
 $index = $root . '/_tables/.index/messages.offsets';
 $queries = array(
@@ -110,9 +112,11 @@ $assert_rows = static function ( string $where, int $count, ?int $decoded = null
 	}
 };
 $query( 'UPDATE wp_messages SET session_id = 9 WHERE session_id = 7 ORDER BY seq DESC LIMIT 1' );
+$assert_rows( 'session_id = 9', 1, 0 ); // A rewrite leaves the sidecar stale, so this read scans and rebuilds it.
 $assert_rows( 'session_id = 9', 1, 1 );
 $assert_rows( 'session_id = 7', 2, 2 );
 $query( 'DELETE FROM wp_messages WHERE session_id = 7 ORDER BY id DESC LIMIT 1' );
+$assert_rows( 'session_id = 7', 1, 0 );
 $assert_rows( 'session_id = 7', 1, 1 );
 $query( 'START TRANSACTION' );
 $query( 'UPDATE wp_messages SET session_id = 10 WHERE session_id = 9' );
@@ -123,6 +127,7 @@ $assert_rows( 'session_id = 9', 1, 1 );
 $query( 'START TRANSACTION' );
 $query( "INSERT INTO wp_messages (session_id, topic, seq) VALUES (9, 'commit', 5)" );
 $query( 'COMMIT' );
+$assert_rows( 'session_id = 9', 2 );
 $assert_rows( 'session_id = 9', 2, 2 );
 
 // Model a crash at the publication boundary by leaving the old sidecar
@@ -173,6 +178,7 @@ try {
 		proc_close( $process );
 	}
 }
+$assert_rows( 'session_id = 99', 36 ); // A writer's first insert can rewrite the snapshot.
 $assert_rows( 'session_id = 99', 36, 36 );
 $indexed_rows = $query( 'SELECT * FROM wp_messages WHERE session_id = 99 ORDER BY id' );
 unlink( $index );

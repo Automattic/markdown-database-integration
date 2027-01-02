@@ -693,7 +693,7 @@ final class WP_Markdown_Native_JSON_Snapshot_Provider extends WP_Markdown_Native
 		$seek      = $offsets->seek( $predicates );
 		if ( ! $this->loaded && null !== $seek && realpath( $directory ) === $directory && ! is_link( $directory ) ) {
 			$witness = WP_Markdown_File_Witness::take( $path );
-			if ( null !== $witness ) {
+			if ( null !== $witness && $witness->identity()['size'] >= WP_Markdown_Native_Table_Offsets::MIN_SNAPSHOT_BYTES ) {
 				$repair = true;
 				$handle = $this->open_verified( $path, $directory, 'table_file' );
 				if ( ! $handle instanceof WP_Markdown_Query_Result ) {

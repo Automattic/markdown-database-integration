@@ -244,7 +244,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					}
 					$rows[] = $row;
 					$rows = array_values( $rows );
-					$written = $this->write( $path, $rows, $schema );
+					$written = $this->write( $path, $rows );
 					if ( $written instanceof WP_Markdown_Query_Result ) {
 						return $written;
 					}
@@ -286,7 +286,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					return WP_Markdown_Query_Result::mutated( 0 );
 				}
 				$rows[ $duplicate ] = $updated;
-				$written            = $this->write( $path, array_values( $rows ), $schema );
+				$written            = $this->write( $path, array_values( $rows ) );
 				if ( $written instanceof WP_Markdown_Query_Result ) {
 					return $written;
 				}
@@ -295,7 +295,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				return WP_Markdown_Query_Result::mutated( 2, $this->auto_increment_value( $updated, $definition ) );
 			}
 			$rows[] = $row;
-			$written = $this->write( $path, $rows, $schema );
+			$written = $this->write( $path, $rows );
 			if ( $written instanceof WP_Markdown_Query_Result ) {
 				return $written;
 			}
@@ -687,7 +687,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					return $violation;
 				}
 			}
-			$written = $this->write( $path, $retained, $schema );
+			$written = $this->write( $path, $retained );
 			if ( $written instanceof WP_Markdown_Query_Result ) {
 				return $written;
 			}
@@ -1208,7 +1208,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 	}
 
 	/** @param array<int,array<string,mixed>> $rows */
-	private function write( string $path, array $rows, WP_Markdown_Native_Table_Schema $schema ): true|WP_Markdown_Query_Result {
+	private function write( string $path, array $rows ): true|WP_Markdown_Query_Result {
 		if ( is_link( $path ) || ( file_exists( $path ) && ! is_file( $path ) ) ) {
 			return $this->failure( 'unsafe_table_file', 'The canonical table file is unavailable or unsafe.' );
 		}
@@ -1253,11 +1253,6 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 		if ( ! @rename( $temp, $path ) ) {
 			@unlink( $temp );
 			return $this->failure( 'table_publish_failed', 'The canonical table rows could not be atomically published.' );
-		}
-		$offsets = WP_Markdown_Native_Table_Index::offsets( $path, $schema );
-		$witness = $offsets->enabled() ? WP_Markdown_File_Witness::take( $path ) : null;
-		if ( null !== $witness ) {
-			$offsets->rebuild( $witness, $json, $rows );
 		}
 		return true;
 	}

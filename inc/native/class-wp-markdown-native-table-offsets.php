@@ -14,21 +14,31 @@ require_once __DIR__ . '/../class-wp-markdown-operation-profile.php';
  * posting per indexed column; it never rewrites the snapshot or posting list.
  * The snapshot is published first and the new witness is published last. A
  * crash anywhere in between leaves a stale witness or a mismatched file size.
- * Full builds use rename, including repairs by concurrent shared-lock readers.
+ * Every slot and posting carries a checksum, so torn writes read as damage.
+ * Only a read builds the whole file, in memory and published by rename. An
+ * UPDATE or DELETE just leaves it stale: building it there would hold the write
+ * lock for an index that the next write may discard.
  * The caller holds the canonical lock. This file is not journaled: rollback
  * and recovery replace the snapshot, which invalidates the derived witness.
  */
 final class WP_Markdown_Native_Table_Offsets {
-	private const FORMAT  = 'mdi-table-offsets/v1';
+	private const FORMAT  = 'mdi-table-offsets/v2';
 	private const HEADER  = 512;
-	private const BUCKETS = 65536;
 	private const SLOT    = 12;
 	private const RECORD  = 60;
-	private const START   = self::HEADER + self::BUCKETS * self::SLOT;
+
+	/** Smaller snapshots are read faster than an index over them can be kept. */
+	public const MIN_SNAPSHOT_BYTES = 262144;
+	private const MIN_BUCKETS       = 64;
+	private const MAX_BUCKETS       = 1048576;
+	/** Average postings per bucket before the next read builds a larger directory. */
+	private const MAX_LOAD = 8;
 
 	/** @var array<string,true> */
 	private array $columns = array();
 	private string $signature;
+	/** Buckets in the file being read or written. Always a power of two. */
+	private int $buckets = self::MIN_BUCKETS;
 
 	public function __construct( private string $path, private WP_Markdown_Native_Table_Schema $schema ) {
 		$definition = $schema->definition();
@@ -95,7 +105,7 @@ final class WP_Markdown_Native_Table_Offsets {
 				$pointer  = $this->head( $handle, $slot );
 				$previous = $end;
 				while ( 0 !== $pointer ) {
-					if ( null === $pointer || $pointer < self::START || $pointer > $previous - self::RECORD || 0 !== ( $pointer - self::START ) % self::RECORD ) {
+					if ( null === $pointer || $pointer < $this->start() || $pointer > $previous - self::RECORD || 0 !== ( $pointer - $this->start() ) % self::RECORD ) {
 						return null;
 					}
 					$record  = self::read_at( $handle, $pointer, self::RECORD );
@@ -184,50 +194,52 @@ final class WP_Markdown_Native_Table_Offsets {
 		if ( ! $this->enabled() || ! $this->safe_directory( true ) || '' === $json || strlen( $json ) !== $witness->identity()['size'] ) {
 			return;
 		}
-		$path   = $this->path();
-		$temp   = $path . '.tmp-' . bin2hex( random_bytes( 8 ) );
-		$handle = @fopen( $temp, 'x+b' );
-		if ( false === $handle ) {
+		$this->buckets = self::MIN_BUCKETS;
+		while ( $this->buckets < count( $rows ) * count( $this->columns ) && $this->buckets < self::MAX_BUCKETS ) {
+			$this->buckets *= 2;
+		}
+		$space    = " \t\r\n";
+		$position = strspn( $json, $space );
+		if ( '[' !== ( $json[ $position ] ?? null ) ) {
 			return;
 		}
-		try {
-			$directory = '';
-			for ( $i = 0; $i < self::BUCKETS; ++$i ) {
-				$directory .= self::seal( pack( 'J', 0 ), self::HEADER + self::SLOT * $i );
-			}
-			if ( ! self::write_at( $handle, self::HEADER, $directory ) ) {
+		++$position;
+		$last    = count( $rows ) - 1;
+		$end     = $this->start();
+		$heads   = array();
+		$records = '';
+		foreach ( $rows as $i => $row ) {
+			$offset = $position + strspn( $json, $space, $position );
+			$length = self::row_length( $json, $offset );
+			if ( null === $length ) {
 				return;
 			}
-			$end      = self::START;
-			$space    = " \t\r\n";
-			$position = strspn( $json, $space );
-			if ( '[' !== ( $json[ $position ] ?? null ) ) {
+			$position  = $offset + $length;
+			$position += strspn( $json, $space, $position );
+			if ( ( $i === $last ? ']' : ',' ) !== ( $json[ $position ] ?? null ) ) {
 				return;
 			}
 			++$position;
-			$last = count( $rows ) - 1;
-			foreach ( $rows as $i => $row ) {
-				$offset = $position + strspn( $json, $space, $position );
-				$length = self::row_length( $json, $offset );
-				if ( null === $length ) {
-					return;
+			foreach ( $this->columns as $column => $_ ) {
+				$key = $this->key( $column, $row[ $column ] ?? null );
+				if ( null === $key ) {
+					continue;
 				}
-				$position  = $offset + $length;
-				$position += strspn( $json, $space, $position );
-				if ( ( $i === $last ? ']' : ',' ) !== ( $json[ $position ] ?? null )
-					|| ! $this->add( $handle, $end, $row, $offset, $length ) ) {
-					return;
-				}
-				++$position;
+				$slot           = $this->slot( $key );
+				$records       .= self::seal( $key . pack( 'JJJ', $heads[ $slot ] ?? 0, $offset, $length ), $end );
+				$heads[ $slot ] = $end;
+				$end           += self::RECORD;
 			}
-			if ( $witness->holds() && $this->publish_header( $handle, $witness, $end ) ) {
-				@rename( $temp, $path );
-			}
-		} finally {
-			fclose( $handle );
-			if ( is_file( $temp ) ) {
-				@unlink( $temp );
-			}
+		}
+		$directory = '';
+		for ( $slot = self::HEADER, $stop = $this->start(); $slot < $stop; $slot += self::SLOT ) {
+			$directory .= self::seal( pack( 'J', $heads[ $slot ] ?? 0 ), $slot );
+		}
+		$path = $this->path();
+		$temp = $path . '.tmp-' . bin2hex( random_bytes( 8 ) );
+		$file = $this->header( $witness, $end ) . $directory . $records;
+		if ( ! $witness->holds() || strlen( $file ) !== @file_put_contents( $temp, $file ) || ! @rename( $temp, $path ) ) {
+			@unlink( $temp );
 		}
 	}
 
@@ -274,7 +286,8 @@ final class WP_Markdown_Native_Table_Offsets {
 		}
 		try {
 			$end = fstat( $handle )['size'] ?? 0;
-			if ( $end >= self::START && $this->add( $handle, $end, $row, $offset, $length ) ) {
+			// An overfull directory goes stale instead, and the next read builds a larger one.
+			if ( $end - $this->start() < $this->buckets * self::MAX_LOAD * self::RECORD && $this->add( $handle, $end, $row, $offset, $length ) ) {
 				$this->publish_header( $handle, $after, $end );
 			}
 		} finally {
@@ -303,9 +316,13 @@ final class WP_Markdown_Native_Table_Offsets {
 		}
 		$opened = WP_Markdown_File_Witness::from_stat( $path, fstat( $handle ) );
 		$size   = $opened?->identity()['size'] ?? 0;
-		if ( null !== $file && $file->is( $opened ) && $size >= self::START
-			&& $this->header( $witness, $size ) === self::read_at( $handle, 0, self::HEADER ) ) {
-			return $handle;
+		$header = self::read_at( $handle, 0, self::HEADER );
+		if ( null !== $file && $file->is( $opened ) && null !== $header && 1 === preg_match( '/:(\d{1,7})\0*$/D', $header, $match ) ) {
+			$this->buckets = (int) $match[1];
+			if ( $this->buckets >= self::MIN_BUCKETS && $this->buckets <= self::MAX_BUCKETS && 0 === ( $this->buckets & ( $this->buckets - 1 ) )
+				&& $size >= $this->start() && $this->header( $witness, $size ) === $header ) {
+				return $handle;
+			}
 		}
 		fclose( $handle );
 		return null;
@@ -317,7 +334,12 @@ final class WP_Markdown_Native_Table_Offsets {
 	}
 
 	private function slot( string $key ): int {
-		return self::HEADER + self::SLOT * ( unpack( 'n', $key )[1] ?? 0 );
+		return self::HEADER + self::SLOT * ( ( unpack( 'N', $key )[1] ?? 0 ) & ( $this->buckets - 1 ) );
+	}
+
+	/** Where postings begin, after the header and the directory. */
+	private function start(): int {
+		return self::HEADER + $this->buckets * self::SLOT;
 	}
 
 	/** @param resource $handle */
@@ -346,13 +368,12 @@ final class WP_Markdown_Native_Table_Offsets {
 	}
 
 	private function header( WP_Markdown_File_Witness $witness, int $size ): string {
-		return str_pad( self::FORMAT . ':' . $this->signature . ':' . $witness->state() . ':' . $size, self::HEADER, "\0" );
+		return str_pad( self::FORMAT . ':' . $this->signature . ':' . $witness->state() . ':' . $size . ':' . $this->buckets, self::HEADER, "\0" );
 	}
 
 	/** @param resource $handle */
 	private function publish_header( $handle, WP_Markdown_File_Witness $witness, int $size ): bool {
-		return fflush( $handle ) && ( ! function_exists( 'fsync' ) || @fsync( $handle ) )
-			&& self::write_at( $handle, 0, $this->header( $witness, $size ) ) && fflush( $handle );
+		return fflush( $handle ) && self::write_at( $handle, 0, $this->header( $witness, $size ) ) && fflush( $handle );
 	}
 
 	private static function seal( string $payload, int $position ): string {

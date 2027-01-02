@@ -36,9 +36,9 @@ final class WP_Markdown_Operation_Profile {
 		self::count( $operation . '_calls' );
 	}
 
-	public static function count( string $name ): void {
+	public static function count( string $name, int $amount = 1 ): void {
 		if ( self::$enabled ) {
-			self::$metrics[ $name ] = ( self::$metrics[ $name ] ?? 0 ) + 1;
+			self::$metrics[ $name ] = ( self::$metrics[ $name ] ?? 0 ) + $amount;
 		}
 	}
 

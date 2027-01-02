@@ -8,6 +8,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once __DIR__ . '/../class-wp-markdown-file-witness.php';
 require_once __DIR__ . '/class-wp-markdown-native-post-catalogue.php';
 require_once __DIR__ . '/class-wp-markdown-native-option-catalogue.php';
+require_once __DIR__ . '/class-wp-markdown-native-table-index.php';
 
 abstract class WP_Markdown_Native_File_Provider implements WP_Markdown_Native_Canonical_Table_Provider {
 
@@ -87,7 +88,7 @@ abstract class WP_Markdown_Native_File_Provider implements WP_Markdown_Native_Ca
 		return $handle;
 	}
 
-	protected function read_json( string $path, string $root, string $kind, ?string &$digest = null ) {
+	protected function read_json( string $path, string $root, string $kind, ?string &$digest = null, ?string &$raw = null ) {
 		$handle = $this->open_verified( $path, $root, $kind );
 		if ( $handle instanceof WP_Markdown_Query_Result ) {
 			return $handle;
@@ -102,7 +103,10 @@ abstract class WP_Markdown_Native_File_Provider implements WP_Markdown_Native_Ca
 					'The canonical state file cannot be read.'
 				);
 			}
-			if ( 4 <= func_num_args() ) {
+			if ( 5 <= func_num_args() ) {
+				$raw = $contents;
+			}
+			if ( 4 === func_num_args() ) {
 				$digest = hash( 'sha256', $contents );
 			}
 			return json_decode( $contents, true, 512, JSON_THROW_ON_ERROR );
@@ -615,9 +619,8 @@ final class WP_Markdown_Native_JSON_Snapshot_Provider extends WP_Markdown_Native
 	}
 
 	/** @return array<int,array<string,mixed>>|WP_Markdown_Query_Result */
-	public function rows(): array|WP_Markdown_Query_Result {
+	public function rows( ?WP_Markdown_Native_Table_Offsets $repair = null ): array|WP_Markdown_Query_Result {
 		$directory = $this->state_root . DIRECTORY_SEPARATOR . '_tables';
-		$path      = $directory . DIRECTORY_SEPARATOR . $this->filename;
 		if ( $this->loaded ) {
 			return $this->snapshot;
 		}
@@ -638,10 +641,20 @@ final class WP_Markdown_Native_JSON_Snapshot_Provider extends WP_Markdown_Native
 		if ( ! file_exists( $path ) && ! is_link( $path ) ) {
 			return $this->snapshot = array();
 		}
-		$data = $this->read_json( $path, $root, 'table_file' );
-		return $this->snapshot = $data instanceof WP_Markdown_Query_Result
+		$witness = null === $repair ? null : WP_Markdown_File_Witness::take( $path );
+		$raw     = null;
+		$digest  = null;
+		$data    = null === $witness ? $this->read_json( $path, $root, 'table_file' ) : $this->read_json( $path, $root, 'table_file', $digest, $raw );
+		if ( is_array( $data ) ) {
+			WP_Markdown_Operation_Profile::count( 'table_scan_rows_decoded', count( $data ) );
+		}
+		$this->snapshot = $data instanceof WP_Markdown_Query_Result
 			? $data
 			: $this->validate_rows( $this->materialize_multisite_user_defaults( $data ) );
+		if ( null !== $witness && null !== $raw && is_array( $this->snapshot ) ) {
+			$repair->rebuild( $witness, $raw, $this->snapshot );
+		}
+		return $this->snapshot;
 	}
 
 	/**
@@ -664,6 +677,43 @@ final class WP_Markdown_Native_JSON_Snapshot_Provider extends WP_Markdown_Native
 			}
 		}
 		return $rows;
+	}
+
+	/**
+	 * Try a witnessed seek before materializing the snapshot. A failed seek
+	 * runs the original scan and repairs the derived index from validated rows.
+	 *
+	 * @param array<int,WP_Markdown_Native_Query_Predicate> $predicates
+	 * @return array<int,array<string,mixed>>|int|WP_Markdown_Query_Result
+	 */
+	public function indexed_candidates( array $predicates, WP_Markdown_Native_Table_Access $access, bool $count_only ): array|int|WP_Markdown_Query_Result {
+		$directory = $this->state_root . '/_tables';
+		$path      = $directory . '/' . $this->filename;
+		$offsets   = WP_Markdown_Native_Table_Index::offsets( $path, $this->schema );
+		$seek      = $offsets->seek( $predicates );
+		if ( ! $this->loaded && null !== $seek && realpath( $directory ) === $directory && ! is_link( $directory ) ) {
+			$witness = WP_Markdown_File_Witness::take( $path );
+			if ( null !== $witness ) {
+				$repair = true;
+				$handle = $this->open_verified( $path, $directory, 'table_file' );
+				if ( ! $handle instanceof WP_Markdown_Query_Result ) {
+					try {
+						if ( $witness->is( WP_Markdown_File_Witness::from_stat( $path, fstat( $handle ) ) ) ) {
+							$rows = $offsets->lookup( $handle, $witness, $seek, $predicates, $access, $count_only, $repair );
+							if ( null !== $rows ) {
+								return $rows;
+							}
+						}
+					} finally {
+						fclose( $handle ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the verified local snapshot handle.
+					}
+				}
+				if ( $repair ) {
+					$this->rows( $offsets );
+				}
+			}
+		}
+		return $this->equality_candidates( $predicates );
 	}
 
 	/**

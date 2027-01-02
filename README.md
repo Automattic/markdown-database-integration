@@ -137,6 +137,16 @@ post bodies preserve `post_content` bytes as received. Options have individual
 files; users, taxonomy, comments, links, non-Markdown posts, and plugin-table
 rows use JSON snapshots. Plugin schemas use SQL.
 
+For eligible single-table queries, `=` and `IN` on the leading column of a
+secondary key can seek directly to candidate rows in the JSON snapshot.
+The executor still applies the query's filters, ordering, and limits.
+Bounded reads retain at most `LIMIT + OFFSET` matching rows, and plain
+`COUNT(*)` counts matches without retaining them. Queries that need the full
+matching set, such as grouped aggregates, still use the existing evaluation
+path over those candidates. The `_tables/.index/*.offsets` files are disposable:
+a missing, stale, or damaged sidecar falls back to a validated snapshot scan
+and is rebuilt from it. Back up the snapshots and schemas, not the indexes.
+
 MDI does not render Markdown, convert editor blocks during live writes, or
 register content-rendering policy. Applications own content format. Conversion
 is confined to explicit import/export.

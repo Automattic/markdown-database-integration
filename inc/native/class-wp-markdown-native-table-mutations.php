@@ -200,11 +200,19 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 						? WP_Markdown_Query_Result::mutated( 0 )
 						: $this->failure( 'duplicate_key', 'The INSERT row duplicates a persisted unique key.' );
 				}
-				$appended = $this->append_row( $path, $row, 0 === $index['row_count'] );
+				$offsets  = WP_Markdown_Native_Table_Index::offsets( $path, $schema );
+				$before   = $offsets->enabled() ? WP_Markdown_File_Witness::take( $path ) : null;
+				$appended = $this->append_row( $path, $row, 0 === $index['row_count'], $offsets, $before );
 				if ( $appended instanceof WP_Markdown_Query_Result ) {
 					return $appended;
 				}
-				$table_index->remember( $suffix, $path, WP_Markdown_Native_Table_Index::with_row( $index, $row, $definition, $schema ) );
+				$index = WP_Markdown_Native_Table_Index::with_row( $index, $row, $definition, $schema );
+				$table_index->remember( $suffix, $path, $index );
+				// Share the compact allocation summary across writers without
+				// rewriting a table-sized set of unique keys on append.
+				if ( $offsets->enabled() && array() === $index['unique'] && ! ( $this->transactions?->is_active() ?? false ) ) {
+					$table_index->save( $suffix, $path, $index, $this->transactions );
+				}
 				if ( $unique_set_verified ) {
 					$this->remember_verified_unique_set( $suffix, $path );
 				}
@@ -236,7 +244,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					}
 					$rows[] = $row;
 					$rows = array_values( $rows );
-					$written = $this->write( $path, $rows );
+					$written = $this->write( $path, $rows, $schema );
 					if ( $written instanceof WP_Markdown_Query_Result ) {
 						return $written;
 					}
@@ -278,7 +286,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					return WP_Markdown_Query_Result::mutated( 0 );
 				}
 				$rows[ $duplicate ] = $updated;
-				$written = $this->write( $path, array_values( $rows ) );
+				$written            = $this->write( $path, array_values( $rows ), $schema );
 				if ( $written instanceof WP_Markdown_Query_Result ) {
 					return $written;
 				}
@@ -287,7 +295,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 				return WP_Markdown_Query_Result::mutated( 2, $this->auto_increment_value( $updated, $definition ) );
 			}
 			$rows[] = $row;
-			$written = $this->write( $path, $rows );
+			$written = $this->write( $path, $rows, $schema );
 			if ( $written instanceof WP_Markdown_Query_Result ) {
 				return $written;
 			}
@@ -329,7 +337,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 	 *
 	 * @param array<string,mixed> $row Row to append.
 	 */
-	private function append_row( string $path, array $row, bool $empty ): true|WP_Markdown_Query_Result {
+	private function append_row( string $path, array $row, bool $empty_snapshot, WP_Markdown_Native_Table_Offsets $offsets, ?WP_Markdown_File_Witness $before ): true|WP_Markdown_Query_Result {
 		if ( is_link( $path ) || ! is_file( $path ) ) {
 			return $this->failure( 'unsafe_table_file', 'The canonical table file is unavailable or unsafe.' );
 		}
@@ -364,7 +372,12 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			if ( -1 === fseek( $handle, $offset ) ) {
 				return $this->failure( 'table_append_failed', 'The canonical table file could not be positioned.' );
 			}
-			$payload = ( $empty ? '' : ',' ) . $encoded . ']';
+			$payload = ( $empty_snapshot ? '' : ',' ) . $encoded . ']';
+			// A snapshot with trailing whitespace could otherwise retain the
+			// same size and second-resolution timestamps after this append.
+			if ( $size === $offset + strlen( $payload ) ) {
+				$payload .= "\n";
+			}
 			if ( strlen( $payload ) !== fwrite( $handle, $payload ) ) {
 				return $this->failure( 'table_append_failed', 'The canonical table row could not be appended.' );
 			}
@@ -376,6 +389,9 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 			}
 		} finally {
 			fclose( $handle );
+		}
+		if ( null !== $before ) {
+			$offsets->append( $before, $row, $offset + ( $empty_snapshot ? 0 : 1 ), strlen( $encoded ) );
 		}
 		return true;
 	}
@@ -671,7 +687,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 					return $violation;
 				}
 			}
-			$written = $this->write( $path, $retained );
+			$written = $this->write( $path, $retained, $schema );
 			if ( $written instanceof WP_Markdown_Query_Result ) {
 				return $written;
 			}
@@ -1192,7 +1208,7 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 	}
 
 	/** @param array<int,array<string,mixed>> $rows */
-	private function write( string $path, array $rows ): true|WP_Markdown_Query_Result {
+	private function write( string $path, array $rows, WP_Markdown_Native_Table_Schema $schema ): true|WP_Markdown_Query_Result {
 		if ( is_link( $path ) || ( file_exists( $path ) && ! is_file( $path ) ) ) {
 			return $this->failure( 'unsafe_table_file', 'The canonical table file is unavailable or unsafe.' );
 		}
@@ -1237,6 +1253,11 @@ final class WP_Markdown_Native_Table_Mutation_Runtime {
 		if ( ! @rename( $temp, $path ) ) {
 			@unlink( $temp );
 			return $this->failure( 'table_publish_failed', 'The canonical table rows could not be atomically published.' );
+		}
+		$offsets = WP_Markdown_Native_Table_Index::offsets( $path, $schema );
+		$witness = $offsets->enabled() ? WP_Markdown_File_Witness::take( $path ) : null;
+		if ( null !== $witness ) {
+			$offsets->rebuild( $witness, $json, $rows );
 		}
 		return true;
 	}

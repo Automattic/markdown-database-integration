@@ -70,6 +70,11 @@ final class WP_Markdown_Native_Transaction_Journal {
 		$this->admitted_roots = array_values( array_unique( $this->admitted_roots ) );
 	}
 
+	/** Whether this journal currently protects a read of the canonical root. */
+	public function holds_root( string $root ): bool {
+		return ( null !== $this->read_lock || null !== $this->write_lock ) && $this->covers_root( $root );
+	}
+
 	/** Whether a provider's exact canonical root was admitted by the runtime factory. */
 	public function covers_root( string $root ): bool {
 		$resolved = realpath( $root );

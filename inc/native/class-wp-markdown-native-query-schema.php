@@ -505,15 +505,7 @@ final class WP_Markdown_Native_Table_Schema {
 			$offsets = array_keys( $rows );
 			usort(
 				$offsets,
-				static function ( int $left, int $right ) use ( $keys ): int {
-					foreach ( $keys[ $left ] as $index => $key ) {
-						$comparison = ( $key['descending'] ? -1 : 1 ) * self::compare_order_values( $key['value'], $keys[ $right ][ $index ]['value'] );
-						if ( 0 !== $comparison ) {
-							return $comparison;
-						}
-					}
-					return 0;
-				}
+				static fn( int $left, int $right ): int => self::compare_order_keys( $keys[ $left ], $keys[ $right ] )
 			);
 		}
 		$ordered = array();
@@ -528,7 +520,7 @@ final class WP_Markdown_Native_Table_Schema {
 	 * @param array<int,array{column:string,descending:bool}> $order_by
 	 * @return array<int,array{value:mixed,descending:bool}>
 	 */
-	private function order_key( array $row, array $order_by ): array {
+	public function order_key( array $row, array $order_by ): array {
 		$key = array();
 		foreach ( $order_by as $item ) {
 			if ( null !== ( $item['like'] ?? null ) || null !== ( $item['field'] ?? null ) ) {
@@ -550,6 +542,17 @@ final class WP_Markdown_Native_Table_Schema {
 			}
 		}
 		return $key;
+	}
+
+	/** Compare the normalized keys used by both full and bounded sorts. */
+	public static function compare_order_keys( array $left, array $right ): int {
+		foreach ( $left as $index => $key ) {
+			$comparison = ( $key['descending'] ? -1 : 1 ) * self::compare_order_values( $key['value'], $right[ $index ]['value'] );
+			if ( 0 !== $comparison ) {
+				return $comparison;
+			}
+		}
+		return 0;
 	}
 
 	/**

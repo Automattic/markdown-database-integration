@@ -6,6 +6,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 require_once __DIR__ . '/../class-wp-markdown-file-witness.php';
+require_once __DIR__ . '/class-wp-markdown-native-table-offsets.php';
 
 /**
  * A rebuildable index over one persisted snapshot table.
@@ -27,6 +28,10 @@ final class WP_Markdown_Native_Table_Index {
 
 	public function path( string $suffix ): string {
 		return $this->tables_directory . DIRECTORY_SEPARATOR . self::DIRECTORY . DIRECTORY_SEPARATOR . $suffix . '.json';
+	}
+
+	public static function offsets( string $snapshot_path, WP_Markdown_Native_Table_Schema $schema ): WP_Markdown_Native_Table_Offsets {
+		return new WP_Markdown_Native_Table_Offsets( $snapshot_path, $schema );
 	}
 
 	/**
@@ -124,7 +129,7 @@ final class WP_Markdown_Native_Table_Index {
 	 * @param  array{max:array<string,int>,unique:array<string,array<int,string>>,summary:array<string,array{null:int,empty:int}>,row_count:int} $index Current index.
 	 * @param  array<string,mixed>                                                               $row   Row to record.
 	 * @param  array<string,mixed>                                                               $definition Compiled definition.
-	 * @return array{max:array<string,int>,unique:array<string,array<int,string>>,row_count:int}
+	 * @return array{max:array<string,int>,unique:array<string,array<int,string>>,summary:array<string,array{null:int,empty:int}>,row_count:int}
 	 */
 	public static function with_row( array $index, array $row, array $definition, WP_Markdown_Native_Table_Schema $schema ): array {
 		foreach ( $index['summary'] as $column => $counts ) {
@@ -262,7 +267,7 @@ final class WP_Markdown_Native_Table_Index {
 	 * table for no additional guarantee.
 	 *
 	 * @param  array<string,mixed> $definition Compiled definition.
-	 * @return array<string,array<int,string>>
+	 * @return array<string,array<int,array{name?:string,length?:int|null}>>
 	 */
 	private static function unique_indexes( array $definition ): array {
 		$generated = array();

@@ -604,8 +604,6 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 				$provider_projection,
 				$pushdown,
 				$order_by[0]['column'],
-				// DISTINCT and evaluated ORDER BY keys resolve after the source read.
-				// A provider bound would discard rows before either can run.
 				$plan->counts_all() || $plan->calculates_found_rows() || null !== $plan->group_by() || array() !== $residual || array() !== $scalar_predicates || null !== $boolean_predicate || array() !== $plan->scalar_having() || $plan->is_distinct() || array() !== $plan->aggregates() || $evaluated_order ? PHP_INT_MAX : $plan->limit_offset() + $plan->limit(),
 				$order_by[0]['descending'],
 				$order_by,
@@ -619,7 +617,9 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 					&& ! $plan->is_distinct()
 					&& array() === $plan->aggregates()
 					&& array() === $plan->subqueries()
-			)
+			),
+			array() === $scalar_predicates && null === $boolean_predicate && array() === $subqueries && ( array() !== $plan->aggregates() || array() === $plan->scalar_having() ),
+			$plan->counts_all() && ! $evaluated_order && ! $plan->calculates_found_rows() && null === $plan->group_by() && array() === $plan->aggregates()
 		);
 		if ( $provided instanceof WP_Markdown_Query_Result ) {
 			return $provided;
@@ -2276,16 +2276,16 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 	}
 
 	/**
-	 * Generic snapshots expose validated source rows; relational work belongs
-	 * here beside residual filtering. Storage-specific providers retain their
-	 * own bounded reads so they can avoid opening unrelated canonical files.
+	 * Snapshot seeks require that this provider filter handles the entire WHERE.
 	 *
 	 * @return iterable<array<string,mixed>>|WP_Markdown_Query_Result
 	 */
 	private function read_provider(
 		WP_Markdown_Native_Table_Provider $provider,
 		WP_Markdown_Native_Table_Schema $schema,
-		WP_Markdown_Native_Table_Access $access
+		WP_Markdown_Native_Table_Access $access,
+		bool $seek_snapshot = false,
+		bool $count_only = false
 	): iterable|WP_Markdown_Query_Result {
 		if ( null !== $this->transactions && true !== ( $accessed = $this->transactions->access() ) ) {
 			return $this->failure( 'transaction_access_failed', $accessed );
@@ -2298,7 +2298,7 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		if ( array() === $predicates && null !== $access->predicate() ) {
 			$predicates[] = $access->predicate();
 		}
-		$rows = $provider->equality_candidates( $predicates );
+		$rows = $this->snapshot_candidates( $provider, $predicates, $access, $seek_snapshot, $count_only );
 		if ( $rows instanceof WP_Markdown_Query_Result ) {
 			return $rows;
 		}
@@ -2938,6 +2938,14 @@ final class WP_Markdown_Native_Query_Runtime implements WP_Markdown_Query_Runtim
 		return null === $this->table_mutations
 			? $this->failure( 'unsupported_grammar', 'mdi-native generic table mutations are unavailable.' )
 			: $this->table_mutations->execute( $request );
+	}
+
+	/** @return array<int,array<string,mixed>>|WP_Markdown_Query_Result */
+	private function snapshot_candidates( WP_Markdown_Native_JSON_Snapshot_Provider $provider, array $predicates, WP_Markdown_Native_Table_Access $access, bool $seek, bool $count_only ): array|WP_Markdown_Query_Result {
+		$rows = $seek && null !== $this->transactions && $this->transactions->holds_root( $provider->canonical_root() )
+			? $provider->indexed_candidates( $predicates, $access, $count_only )
+			: $provider->equality_candidates( $predicates );
+		return is_int( $rows ) ? $this->count_result( $rows, true ) : $rows;
 	}
 
 	private function failure( string $reason, string $message ): WP_Markdown_Query_Result {

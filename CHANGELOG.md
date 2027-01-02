@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.18.4] - 2027-01-02
+
+### Fixed
+- return every row when sorting non-ASCII titles
+
 ## [0.18.3] - 2027-01-02
 
 ### Fixed

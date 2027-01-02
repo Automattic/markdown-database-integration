@@ -68,7 +68,8 @@ $checks = array(
 	'a generated core table orders its integer columns numerically' => array( 'hundred', 'thirty', 'four' ) === $column( $generated, 'meta_value' ),
 	'a leading string term still fails closed' => $unsupported( $string_leading ) && $unsupported( $string_leading_then_integer ),
 	'a later string term without an exact comparison still fails closed' => $unsupported( $uncompared_string ),
-	'a later string term with a non-ASCII value still fails closed' => $unsupported( $non_ascii ),
+	'a later string term orders non-ASCII values without losing rows' => 7 === $non_ascii->return_value()
+		&& array( 'two-c', 'skip', 'nine-a', 'nine-a-again', 'accented', 'ten-a', 'ten-b' ) === $column( $non_ascii, 'meta_value' ),
 );
 
 $failed = 0;

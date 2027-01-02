@@ -1,5 +1,5 @@
 <?php
-/** Ordered reads for admin list tables, with an ASCII collation guard. */
+/** Ordered reads for admin list tables, including Unicode titles. */
 
 declare( strict_types=1 );
 
@@ -53,6 +53,7 @@ if ( ! mkdir( $root . '/_options', 0777, true ) || ! mkdir( $root . '/_tables', 
 /** Write one canonical Markdown page. */
 function write_ordered_page( string $root, int $id, string $slug, string $title, int $menu_order ): void {
 	$date = '2026-08-0' . max( 1, $id % 9 ) . ' 00:00:00';
+	$title = json_encode( $title, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR );
 	$document = <<<MARKDOWN
 	---
 	type: document
@@ -138,8 +139,13 @@ $pages = column_values( $runtime, 'SELECT ID, post_title FROM wp_posts WHERE pos
 $titles = column_values( $runtime, 'SELECT post_title FROM wp_posts WHERE post_type = \'page\' ORDER BY post_title ASC', 'post_title' );
 
 write_ordered_page( $root, 34, 'cafe', 'Café', 0 );
+write_ordered_page( $root, 35, 'dash', 'Mid — dash', 5 );
+write_ordered_page( $root, 36, 'non-latin', '東京', 5 );
+write_ordered_page( $root, 37, 'dash-digit', 'Mid 2', 5 );
+write_ordered_page( $root, 38, 'cafe-noir', 'Cafe noir', 0 );
+write_ordered_page( $root, 39, 'plain-cafe', 'Cafe', 0 );
+write_ordered_page( $root, 40, 'quote', 'Mid “quote”', 5 );
 $runtime = WP_Markdown_Native_Runtime_Factory::runtime( $root, 'wp_', null, false, $root );
-$unicode = column_values( $runtime, 'SELECT post_title FROM wp_posts WHERE post_type = \'page\' ORDER BY post_title ASC', 'post_title' );
 
 $checks = array(
 	'users list by login is ASCII case-insensitive' => array( 'Admin', 'bob' ) === $users['values']
@@ -147,9 +153,23 @@ $checks = array(
 	'pages list uses menu_order then title' => array( 'alpha', 'Zeta', 'Mid' ) === $pages['values']
 		&& null === $pages['reason'],
 	'title order is ASCII case-insensitive' => array( 'alpha', 'Mid', 'Zeta' ) === $titles['values'],
-	'a non-ASCII title fails closed' => false === $unicode['return']
-		&& 'unsupported_order' === $unicode['reason'],
 );
+
+$unicode_orders = array(
+	'ASC'  => array( 'alpha', 'Café', 'Cafe', 'Cafe noir', 'Mid', 'Mid “quote”', 'Mid — dash', 'Mid 2', 'Zeta', '東京' ),
+	'DESC' => array( '東京', 'Zeta', 'Mid 2', 'Mid — dash', 'Mid “quote”', 'Mid', 'Cafe noir', 'Café', 'Cafe', 'alpha' ),
+);
+foreach ( $unicode_orders as $direction => $expected ) {
+	$plain = column_values( $runtime, "SELECT post_title FROM wp_posts WHERE post_type = 'page' ORDER BY post_title $direction", 'post_title' );
+	$joined = column_values( $runtime, "SELECT p.post_title FROM wp_posts p INNER JOIN wp_users u ON p.post_author = u.ID WHERE p.post_type = 'page' ORDER BY p.post_title $direction", 'post_title' );
+	$compound = column_values( $runtime, "SELECT post_title FROM wp_posts WHERE post_type = 'page' AND menu_order = 5 ORDER BY menu_order ASC, post_title $direction", 'post_title' );
+	$checks[ "Unicode titles preserve all rows and sort consistently ($direction)" ] = $expected === $plain['values']
+		&& $expected === $joined['values']
+		&& array_values( array_intersect( $expected, array( 'Mid', 'Mid “quote”', 'Mid — dash', 'Mid 2', '東京' ) ) ) === $compound['values']
+		&& null === $plain['reason']
+		&& null === $joined['reason']
+		&& null === $compound['reason'];
+}
 
 $failed = false;
 foreach ( $checks as $label => $passed ) {

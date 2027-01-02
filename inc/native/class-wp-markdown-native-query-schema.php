@@ -156,12 +156,9 @@ final class WP_Markdown_Native_Table_Schema {
 	 *
 	 * A textual column that is not otherwise orderable may still follow an
 	 * integer leading term when the schema already compares it exactly: it
-	 * declares a lookup, so equality on it is already decided by the column's
-	 * ASCII case-insensitive normalizer. Ordering then uses that same folded
-	 * comparison within each run of equal integers, and the row check in
-	 * unsupported_order_reason() still refuses any non-ASCII value. Such a
-	 * column never leads a key, because its order alone would answer a
-	 * collation question this engine does not implement.
+	 * declares a lookup. This admits it as a tie-breaker without admitting it
+	 * as a leading term. Admitted text columns share the same ORDER BY folding,
+	 * independently of their lookup rules.
 	 *
 	 * @param string      $column  Ordered column.
 	 * @param string|null $leading Column of the key's leading plain term, when
@@ -301,18 +298,17 @@ final class WP_Markdown_Native_Table_Schema {
 	 * Whether a range comparison over this column is deterministic.
 	 *
 	 * Numeric and temporal columns carry one unambiguous order, so a range
-	 * over them answers the same question MySQL answers. Text ordering depends
-	 * on a collation this engine does not implement, so a textual range stays
-	 * fail-closed rather than guessing at one.
+	 * over them answers the same question MySQL answers. The approximate text
+	 * order is only for sorting rows, not deciding which rows match a range.
 	 *
-	 * @param array<int,int|string> $values
+	 * @param array<int,mixed> $values
 	 */
 	private function allows_range( string $column, array $values ): bool {
 		if ( array() === $values || ! in_array( $this->columns[ $column ]->type(), self::RANGE_TYPES, true ) ) {
 			return false;
 		}
 		foreach ( $values as $value ) {
-			if ( null === $value || null === $this->order_value( $column, $value ) ) {
+			if ( null === $value || null === $this->normalized_comparison_value( $column, $value ) ) {
 				return false;
 			}
 		}
@@ -329,8 +325,8 @@ final class WP_Markdown_Native_Table_Schema {
 		if ( ! isset( $this->columns[ $column ] ) ) {
 			return null;
 		}
-		$left  = $this->order_value( $column, $left );
-		$right = $this->order_value( $column, $right );
+		$left  = $this->normalized_comparison_value( $column, $left );
+		$right = $this->normalized_comparison_value( $column, $right );
 		if ( null === $left || null === $right ) {
 			return null;
 		}
@@ -401,7 +397,7 @@ final class WP_Markdown_Native_Table_Schema {
 
 	/** @param array<string,mixed> $left @param array<string,mixed> $right */
 	public function compare_rows( string $column, array $left, array $right ): int {
-		$comparison = $this->compare_values( $column, $left[ $column ], $right[ $column ] );
+		$comparison = $this->compare_row_order_column( $column, $left[ $column ], $right[ $column ] );
 		if ( 0 !== $comparison || $column !== $this->natural_order ) {
 			return $comparison;
 		}
@@ -409,12 +405,19 @@ final class WP_Markdown_Native_Table_Schema {
 			if ( $identity === $column ) {
 				continue;
 			}
-			$comparison = $this->compare_values( $identity, $left[ $identity ], $right[ $identity ] );
+			$comparison = $this->compare_row_order_column( $identity, $left[ $identity ], $right[ $identity ] );
 			if ( 0 !== $comparison ) {
 				return $comparison;
 			}
 		}
 		return 0;
+	}
+
+	private function compare_row_order_column( string $column, mixed $left, mixed $right ): int {
+		if ( $this->orders_textually( $column ) ) {
+			return self::compare_order_values( $this->order_value( $column, $left ), $this->order_value( $column, $right ) );
+		}
+		return $this->compare_values( $column, $left, $right );
 	}
 
 	/**
@@ -462,10 +465,7 @@ final class WP_Markdown_Native_Table_Schema {
 			}
 			foreach ( $rows as $row ) {
 				$value = $row[ $column ] ?? null;
-				if ( null === $value ) {
-					continue;
-				}
-				if ( ! is_string( $value ) || 1 === preg_match( '/[^\x00-\x7F]/', $value ) ) {
+				if ( null !== $value && ! is_string( $value ) ) {
 					return 'unsupported_order';
 				}
 			}
@@ -756,6 +756,69 @@ final class WP_Markdown_Native_Table_Schema {
 	}
 
 	private function order_value( string $column, mixed $value ): mixed {
+		if ( ! $this->orders_textually( $column ) || ! is_string( $value ) ) {
+			return $this->normalized_comparison_value( $column, $value );
+		}
+		$folded = self::fold_order_text( $value );
+		// Keep existing column rules such as ignoring trailing spaces, but a
+		// refusal by an ASCII lookup normalizer must not discard a sort value.
+		return $this->column( $column )->normalize( $folded ) ?? $folded;
+	}
+
+	/**
+	 * Approximate utf8mb4_unicode_ci for common Latin letters and punctuation.
+	 * Unmapped bytes sort after ASCII at the first differing position, in
+	 * UTF-8 byte order (also deterministic for malformed input). Keep the
+	 * mapping fixed rather than depending on locale, ICU, or iconv tables.
+	 */
+	private static function fold_order_text( string $value ): string {
+		if ( 0 === preg_match( '/[^\x00-\x7F]/', $value ) ) {
+			return strtolower( $value );
+		}
+		static $folds = null;
+		if ( null === $folds ) {
+			$groups = array(
+				'a'  => 'ÀÁÂÃÄÅàáâãäåĀāĂăĄąǍǎ',
+				'ae' => 'Ææ',
+				'c'  => 'ÇçĆćĈĉĊċČč',
+				'd'  => 'ÐðĎďĐđ',
+				'e'  => 'ÈÉÊËèéêëĒēĔĕĖėĘęĚě',
+				'g'  => 'ĜĝĞğĠġĢģ',
+				'h'  => 'ĤĥĦħ',
+				'i'  => 'ÌÍÎÏìíîïĨĩĪīĬĭĮįİıǏǐ',
+				'j'  => 'Ĵĵ',
+				'k'  => 'Ķķ',
+				'l'  => 'ĹĺĻļĽľŁł',
+				'n'  => 'ÑñŃńŅņŇň',
+				'o'  => 'ÒÓÔÕÖØòóôõöøŌōŎŏŐőǑǒ',
+				'oe' => 'Œœ',
+				'r'  => 'ŔŕŖŗŘř',
+				's'  => 'ŚśŜŝŞşŠšſ',
+				'ss' => 'ẞß',
+				't'  => 'ŢţŤťŦŧ',
+				'u'  => 'ÙÚÛÜùúûüŨũŪūŬŭŮůŰűŲųǓǔ',
+				'w'  => 'ŴŵẀẁẂẃẄẅ',
+				'y'  => 'ÝýÿŶŷŸ',
+				'z'  => 'ŹźŻżŽž',
+				'-'  => '‐‑‒–—―−',
+				"'"  => '‘’‚‛‹›',
+				'"'  => '“”„‟«»',
+				'.'  => '…',
+				' '  => "\u{00A0}\u{202F}",
+				''   => "\u{0300}\u{0301}\u{0302}\u{0303}\u{0304}\u{0306}\u{0307}\u{0308}\u{030A}\u{030B}\u{030C}\u{0327}\u{0328}",
+			);
+			$folds  = array();
+			foreach ( $groups as $replacement => $characters ) {
+				preg_match_all( '/./us', $characters, $matches );
+				foreach ( $matches[0] as $character ) {
+					$folds[ $character ] = $replacement;
+				}
+			}
+		}
+		return strtolower( strtr( $value, $folds ) );
+	}
+
+	private function normalized_comparison_value( string $column, mixed $value ): mixed {
 		$value = $this->column( $column )->normalize( $value );
 		if ( $this->orders_numerically( $column ) && is_string( $value ) ) {
 			$integer = filter_var( $value, FILTER_VALIDATE_INT );

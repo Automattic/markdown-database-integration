@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.18.3] - 2027-01-02
+
+### Fixed
+- seek JSON snapshots through secondary indexes
+
 ## [0.18.2] - 2026-12-30
 
 ### Fixed

@@ -319,8 +319,7 @@ final class WP_Markdown_Native_Schema_Catalog {
 
 		// Decimal and temporal SQL types have an unambiguous native order even
 		// without an index; the schema orders every integer column itself.
-		// Textual ordering still requires the conservative indexed/ASCII path
-		// below because its collation is not generic.
+		// Textual ordering still requires the indexed path below.
 		foreach ( $definition['columns'] as $name => $column ) {
 			if ( ( self::is_decimal( $column['type'] ) || in_array( $column['type'], array( 'date', 'datetime', 'timestamp', 'time', 'year' ), true ) )
 				&& ! in_array( $name, $order_columns, true )
@@ -328,8 +327,7 @@ final class WP_Markdown_Native_Schema_Catalog {
 				$order_columns[] = $name;
 			}
 		}
-		// Indexed textual columns remain orderable only when their values are
-		// ASCII, which is checked by the schema at read time.
+		// Indexed textual columns use the schema's shared text ordering.
 		foreach ( $definition['indexes'] as $index ) {
 			foreach ( $index['columns'] as $index_column ) {
 				$name = $index_column['name'] ?? '';
@@ -343,16 +341,14 @@ final class WP_Markdown_Native_Schema_Catalog {
 			$values,
 			static fn( mixed $value ): bool => ! is_string( $value ) || 1 === preg_match( '/[^\x00-\x7F]/', $value )
 		);
-		// A range comparison is the ordering question ORDER BY already answers,
-		// so it is offered wherever this schema can order a column. The schema
-		// still refuses a range whose literal has no place in that order.
+		// Unlike ORDER BY, ranges decide which rows match and require an exact
+		// comparison, so only numeric and temporal columns expose them here.
 		$ranges = array( '<', '<=', '>', '>=', 'BETWEEN' );
 		foreach ( $definition['columns'] as $name => $column ) {
 			if ( self::is_integer( $column['type'] ) || self::is_decimal( $column['type'] ) ) {
 				$overlay['columns'][ $name ] = array( 'filter_operators' => array_merge( array( '=', 'IN', 'NOT IN', '<>' ), $ranges ) );
 			} elseif ( in_array( $column['type'], array( 'char', 'varchar', 'enum', 'set', 'tinytext', 'text', 'mediumtext', 'longtext' ), true ) ) {
-				// Text ordering needs a collation this engine does not
-				// implement, so text carries equality and LIKE only.
+				// Approximate text ordering is not used for predicates.
 				$overlay['columns'][ $name ] = array(
 					'filter_operators' => array( '=', 'IN', 'NOT IN', '<>', 'LIKE', 'NOT LIKE', 'REGEXP' ),
 					'filter_validator' => $ascii,
@@ -450,7 +446,7 @@ final class WP_Markdown_Native_Schema_Catalog {
 	 *
 	 * Numeric and temporal columns carry one unambiguous order, so they also
 	 * answer range comparisons. Text answers equality and pattern matching,
-	 * because ordering it needs a collation this engine does not implement.
+	 * but does not use the approximate ORDER BY collation for ranges.
 	 *
 	 * @return array<int,string>
 	 */
